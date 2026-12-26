@@ -178,6 +178,8 @@ Result<Config> LoadConfigFromJson(const std::string& path) {
   ExtractUint(text, "topk", &cfg.topk);
   ExtractUint(text, "nprobe", &cfg.nprobe);
   ExtractUintArray(text, "nprobe_sweep", &cfg.nprobe_sweep);
+  ExtractString(text, "batch_cache_mode", &cfg.batch_cache_mode);
+  ExtractString(text, "batch_cache_dir", &cfg.batch_cache_dir);
   ExtractString(text, "final_state_cache_mode", &cfg.final_state_cache_mode);
   ExtractString(text, "final_state_cache_path", &cfg.final_state_cache_path);
   ExtractBool(text, "final_state_cache_store_vectors", &cfg.final_state_cache_store_vectors);
@@ -225,6 +227,8 @@ Result<Config> LoadConfigFromJson(const std::string& path) {
   ExtractDouble(text, "merge_assignment_hard_cap_ratio", &cfg.merge_assignment_hard_cap_ratio);
   ExtractDouble(text, "merge_assignment_lambda", &cfg.merge_assignment_lambda);
   ExtractBool(text, "enable_global_rebuild", &cfg.enable_global_rebuild);
+  ExtractString(text, "global_rebuild_policy", &cfg.global_rebuild_policy);
+  ExtractDouble(text, "global_rebuild_score_threshold", &cfg.global_rebuild_score_threshold);
   ExtractUint(text, "global_rebuild_max_count", &cfg.global_rebuild_max_count);
   ExtractDouble(text,
                 "global_rebuild_main_imbalance_ratio",
@@ -355,6 +359,9 @@ Result<Config> LoadConfigFromJson(const std::string& path) {
   if (cfg.merge_assignment_lambda < 0.0) {
     return Status::InvalidArgument("merge_assignment_lambda must be >= 0");
   }
+  if (cfg.global_rebuild_policy != "original" && cfg.global_rebuild_policy != "cost_aware") {
+    return Status::InvalidArgument("global_rebuild_policy must be original or cost_aware");
+  }
   if (cfg.global_rebuild_main_imbalance_ratio < 0.0) {
     return Status::InvalidArgument("global_rebuild_main_imbalance_ratio must be >= 0");
   }
@@ -434,6 +441,16 @@ Result<Config> LoadConfigFromJson(const std::string& path) {
   if (std::any_of(cfg.nprobe_sweep.begin(), cfg.nprobe_sweep.end(),
                   [](uint32_t value) { return value == 0; })) {
     return Status::InvalidArgument("nprobe_sweep values must be positive");
+  }
+  if (cfg.batch_cache_mode != "off") {
+    if (cfg.batch_cache_mode != "prepare" && cfg.batch_cache_mode != "load")
+      return Status::InvalidArgument("batch_cache_mode must be off, prepare or load");
+    if (cfg.batch_cache_dir.empty() || !cfg.enable_streaming || cfg.streaming_mode != "batch" ||
+        !cfg.enable_dynamic_ground_truth || cfg.skip_query_ground_truth ||
+        !cfg.nprobe_sweep.empty() || cfg.final_state_cache_mode != "off" || !cfg.topk)
+      return Status::InvalidArgument(
+          "Batch cache requires batch_cache_dir, batch streaming and dynamic GT with topk > 0, "
+          "without nprobe sweep or final-state cache");
   }
   if (cfg.final_state_cache_mode != "off" && cfg.final_state_cache_mode != "save" &&
       cfg.final_state_cache_mode != "load" && cfg.final_state_cache_mode != "prepare") {

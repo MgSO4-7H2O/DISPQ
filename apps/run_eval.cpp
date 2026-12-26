@@ -35,6 +35,7 @@
 #include "common/prebuilt_index.h"
 #include "common/timer.h"
 #include "common/types.h"
+#include "batch_gt_cache.h"
 #include "eval_memory.h"
 #include "eval/eval_counter.h"
 #include "eval/eval_output.h"
@@ -879,7 +880,8 @@ Result<EvalMetrics> EvaluateState(const Config& config,
                                   const std::optional<DeltaShard>& active_delta,
                                   const SearchParams& params,
                                   const std::vector<std::vector<DocId>>* cached_ground_truth = nullptr,
-                                  std::vector<std::vector<DocId>>* ground_truth_out = nullptr) {
+                                  std::vector<std::vector<DocId>>* ground_truth_out = nullptr,
+                                  BatchGTCache* batch_gt = nullptr) {
   if (seen_rows == 0 || seen_rows > static_cast<uint32_t>(base_whitened.rows())) {
     return Status::InvalidArgument("EvaluateState: invalid seen_rows");
   }
@@ -948,14 +950,24 @@ Result<EvalMetrics> EvaluateState(const Config& config,
       return Status::InvalidArgument("EvaluateState: no searchable docs");
     }
 
-    auto gt_res = ExactSearchDocIdsBlockwise(
-        queries_whitened, base_whitened, searchable_doc_ids, config.topk);
-    if (!gt_res.ok()) {
-      return gt_res.status();
+    if (!batch_gt || batch_gt->preparing) {
+      auto gt_res = ExactSearchDocIdsBlockwise(
+          queries_whitened, base_whitened, searchable_doc_ids, config.topk);
+      if (!gt_res.ok()) return gt_res.status();
+      ground_truth_storage = std::move(gt_res.value());
     }
-    ground_truth_storage = std::move(gt_res.value());
-    ground_truth = &ground_truth_storage;
-    if (ground_truth_out != nullptr) *ground_truth_out = ground_truth_storage;
+    if (batch_gt) {
+      if (batch_gt->preparing) batch_gt->last = std::move(ground_truth_storage);
+      auto status = batch_gt->Transfer(seen_rows, whitening_version, base_whitened,
+                                       queries_whitened, config.topk, searchable_doc_ids,
+                                       searchable_seen);
+      if (!status.ok()) return status;
+      if (batch_gt->preparing) return EvalMetrics{};
+      ground_truth = &batch_gt->last;
+    } else {
+      ground_truth = &ground_truth_storage;
+    }
+    if (ground_truth_out != nullptr) *ground_truth_out = *ground_truth;
   }
   if (compute_ground_truth &&
       (ground_truth == nullptr ||
@@ -1568,6 +1580,21 @@ int main(int argc, char** argv) {
       dataset_label = ds_path.stem().string();
     }
   }
+  const bool prepare_batch = config.batch_cache_mode == "prepare";
+  const bool load_batch = config.batch_cache_mode == "load";
+  std::optional<BatchGTCache> batch_gt;
+  uint64_t batch_main_fingerprint = 0;
+  if (prepare_batch || load_batch) {
+    if (runtime_opts.prebuilt_index_dir || runtime_opts.use_default_prebuilt_index ||
+        runtime_opts.fresh_index) {
+      std::cerr << "batch_cache_dir controls the initial index. Omit index CLI flags." << std::endl;
+      return 1;
+    }
+    batch_gt.emplace();
+    if (load_batch) runtime_opts.prebuilt_index_dir = config.batch_cache_dir;
+    std::cout << "[BATCH_CACHE] " << config.batch_cache_mode << " dir="
+              << config.batch_cache_dir << std::endl;
+  }
   if (runtime_opts.use_default_prebuilt_index) {
     runtime_opts.prebuilt_index_dir = DefaultPrebuiltIndexDir(config_path, dataset_label);
   }
@@ -1679,6 +1706,10 @@ int main(int argc, char** argv) {
       (config.merge_trigger_rows > 0) ? config.merge_trigger_rows : delta_train_rows;
   const uint32_t stream_start_idx = main_rows_initial + delta_train_rows;
   const uint32_t total_stream_rows = nx > stream_start_idx ? nx - stream_start_idx : 0;
+  if (batch_gt && !total_stream_rows) {
+    std::cerr << "Batch cache requires rows after the initial Main and Delta seed" << std::endl;
+    return 1;
+  }
   std::cout << "[INFO] main_rows=" << main_rows_initial
             << ", delta_train_rows=" << delta_train_rows
             << ", delta_ivf_nlist=" << delta_ivf_nlist
@@ -1917,6 +1948,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     PrebuiltMainIndexArtifact artifact = std::move(artifact_res.value());
+    if (load_batch) batch_main_fingerprint = BatchMainFingerprint(artifact);
     if (artifact.metadata.dim != config.dim) {
       std::cerr << "Prebuilt index dim " << artifact.metadata.dim
                 << " mismatches runtime dim " << config.dim << std::endl;
@@ -2076,6 +2108,30 @@ int main(int argc, char** argv) {
               << ", pq_encode_us=" << initial_main_ingest_profile.encode_us
               << ", assignment_us=" << initial_main_ingest_profile.assignment_us
               << std::endl;
+  }
+  if (prepare_batch) {
+    PrebuiltMainIndexMetadata meta;
+    meta.dim = config.dim;
+    meta.main_rows = main_rows_initial;
+    meta.total_rows = nx;
+    meta.whiten_version = whiten_version;
+    meta.index_version = main_versions.index_version;
+    meta.use_whitening = config.use_whitening;
+    meta.config_path = config_path;
+    meta.dataset_path = base_dataset_path.value_or("synthetic");
+    auto status = SaveBatchMain(config.batch_cache_dir, meta, *main_ivf, *whitening,
+                                &batch_main_fingerprint);
+    if (!status.ok()) {
+      std::cerr << status.ToString() << std::endl;
+      return 1;
+    }
+  }
+  if (batch_gt) {
+    auto status = batch_gt->Open(config, prepare_batch, batch_main_fingerprint);
+    if (!status.ok()) {
+      std::cerr << status.ToString() << std::endl;
+      return 1;
+    }
   }
   record_memory("after_initial_main_index", init_visible_rows);
   const double init_rebuild_ms = init_whitening_ms + init_whitening_transform_ms +
@@ -2429,6 +2485,7 @@ int main(int argc, char** argv) {
     return decision;
   };
 
+  const bool cost_aware = config.global_rebuild_policy == "cost_aware";
   auto EvaluateGlobalRebuildDecision = [&](uint32_t seen_rows)
       -> Result<GlobalRebuildDecision> {
     GlobalRebuildDecision decision;
@@ -2459,7 +2516,9 @@ int main(int argc, char** argv) {
     const std::vector<uint32_t>& sizes = sizes_res.value();
     decision.main_nlist = static_cast<uint32_t>(sizes.size());
     uint64_t non_empty_total = 0;
+    double sum_squares = 0.0;
     for (uint32_t sz : sizes) {
+      sum_squares += static_cast<double>(sz) * sz;
       if (sz > 0) {
         decision.main_non_empty_lists++;
         non_empty_total += static_cast<uint64_t>(sz);
@@ -2479,9 +2538,21 @@ int main(int argc, char** argv) {
           decision.main_imbalance_ratio >= config.global_rebuild_main_imbalance_ratio;
     }
 
-    decision.should_trigger = decision.main_rows_trigger || decision.imbalance_trigger;
+    const double total = static_cast<double>(non_empty_total);
+    if (total > 0.0) {
+      decision.main_if = decision.main_nlist * sum_squares / (total * total);
+    }
+    if (main_rows_current > 0) {
+      decision.growth_ratio =
+          static_cast<double>(decision.main_rows_since_last_rebuild) / main_rows_current;
+    }
+    decision.rebuild_score = (decision.main_if - 1.0) * decision.growth_ratio;
+    const bool structure_trigger = decision.imbalance_trigger &&
+        (!cost_aware || decision.rebuild_score >= config.global_rebuild_score_threshold);
+    decision.score_insufficient = decision.imbalance_trigger && !structure_trigger;
+    decision.should_trigger = decision.main_rows_trigger || structure_trigger;
     if (!decision.should_trigger) {
-      decision.reason = "none";
+      if (decision.score_insufficient) decision.reason = "score_low";
       return decision;
     }
     if (config.global_rebuild_cooldown_rows > 0 && seen_rows > last_global_rebuild_rows &&
@@ -2501,7 +2572,7 @@ int main(int argc, char** argv) {
     if (decision.main_rows_trigger) {
       append_reason("main_rows");
     }
-    if (decision.imbalance_trigger) {
+    if (structure_trigger) {
       append_reason("main_structure_imbalance");
     }
     decision.reason = reason.empty() ? "triggered" : reason;
@@ -2856,10 +2927,12 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
                              active_delta,
                              params,
                              cached_ground_truth,
-                             ground_truth_out);
+                             ground_truth_out,
+                             batch_gt ? &*batch_gt : nullptr);
     if (!res.ok()) {
       return res.status();
     }
+    if (prepare_batch) return EvalMetrics{};
     EvalMetrics m = res.value();
     m.rebuild_ms = rebuild_ms_total;
     const uint64_t eval_id = counters.NextEvalSequence();
@@ -2883,7 +2956,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
                             bool active_window_ready,
                             bool will_commit_merge,
                             std::vector<MinibatchRecord> minibatches) -> Status {
-    if (!collect_snapshots) {
+    if (prepare_batch || !collect_snapshots) {
       return Status::OK();
     }
     SnapshotRecord snap;
@@ -3417,7 +3490,14 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
                   << ", rows_trigger=" << std::boolalpha << global_trigger.main_rows_trigger
                   << ", imbalance_trigger=" << global_trigger.imbalance_trigger
                   << ", should_trigger=" << global_trigger.should_trigger
-                  << ", reason=" << global_trigger.reason << std::noboolalpha << std::endl;
+                  << ", reason=" << global_trigger.reason
+                  << ", policy=" << config.global_rebuild_policy
+                  << ", main_if=" << global_trigger.main_if
+                  << ", growth_ratio=" << global_trigger.growth_ratio
+                  << ", rebuild_score=" << global_trigger.rebuild_score
+                  << ", score_threshold=" << config.global_rebuild_score_threshold
+                  << ", score_insufficient=" << global_trigger.score_insufficient
+                  << std::noboolalpha << std::endl;
         if (global_trigger.should_trigger) {
           Status rebuild_status = RunGlobalRebuild(global_trigger);
           if (!rebuild_status.ok()) {
@@ -3469,6 +3549,19 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     }
   }
 
+  if (batch_gt) {
+    auto status = batch_gt->Finish();
+    if (!status.ok()) {
+      std::cerr << status.ToString() << std::endl;
+      return 1;
+    }
+    if (prepare_batch) {
+      std::cout << "[BATCH_CACHE] initial Main and snapshot GT saved in "
+                << config.batch_cache_dir << std::endl;
+      return 0;
+    }
+  }
+
   EvalMetrics final_metrics;
   std::vector<std::pair<uint32_t, EvalMetrics>> query_recall_curve;
   Config final_evaluation_config = config;
@@ -3514,7 +3607,8 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
                                    "final",
                                    last_insert_begin,
                                    last_insert_end,
-                                   nullptr,
+                                   // No mutation between the last snapshot and final evaluation.
+                                   load_batch ? &batch_gt->last : nullptr,
                                    config.final_state_cache_mode == "save"
                                        ? &final_ground_truth
                                        : nullptr,

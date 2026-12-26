@@ -9,3 +9,4 @@
 .venv
 *.pdf
 /logs
+/configs_backup

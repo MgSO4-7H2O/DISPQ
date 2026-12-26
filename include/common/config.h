@@ -15,6 +15,9 @@ struct Config {
   // Non-empty list enables final-state recall/latency sweep instead of
   // evaluating intermediate streaming snapshots.
   std::vector<uint32_t> nprobe_sweep;
+  // Batch replay uses an initial Main and one exact GT record per evaluation.
+  std::string batch_cache_mode{"off"};
+  std::string batch_cache_dir;
   // Optional reusable terminal-state artifact. "save" writes it after a full run;
   // "load" bypasses mutation replay and evaluates the cached final state.
   std::string final_state_cache_mode{"off"};
@@ -95,6 +98,8 @@ struct Config {
   double merge_assignment_lambda{0.2};
   // Global rebuild trigger config (keep small and explicit).
   bool enable_global_rebuild{false};
+  std::string global_rebuild_policy{"original"};
+  double global_rebuild_score_threshold{1.0};
   // Hard cap of global rebuild count in one run; 0 disables global rebuild.
   uint32_t global_rebuild_max_count{0};
   // Trigger global rebuild when main max_list_size / avg_non_empty_list_size >= threshold.

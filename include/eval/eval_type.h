@@ -322,6 +322,10 @@ struct GlobalRebuildDecision {
   uint32_t main_max_list_size{0};
   double main_avg_non_empty_list_size{0.0};
   double main_imbalance_ratio{0.0};
+  double main_if{0.0};
+  double growth_ratio{0.0};
+  double rebuild_score{0.0};
+  bool score_insufficient{false};
   std::string reason;
 };
 
