@@ -14,6 +14,7 @@
 #endif
 
 #include "common/config.h"
+#include "batch_vectors.h"
 #include "common/dataset.h"
 #include "common/prebuilt_index.h"
 #include "common/timer.h"
@@ -163,6 +164,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   Config config = config_res.value();
+  const bool ssd = config.main_vector_storage == "ssd";
+  if (ssd && !config.pq_enable) {
+    std::cerr << "SSD Main storage requires IVF-PQ" << std::endl;
+    return 1;
+  }
   std::cout << "Loaded " << config.ToString() << std::endl;
 
   std::optional<std::string> dataset_spec =
@@ -181,8 +187,15 @@ int main(int argc, char** argv) {
   }
 
   MatrixRM X;
+  ann::eval_memory::BaseVectorSource source;
   uint32_t nx = 0;
-  if (base_dataset_path) {
+  if (ssd && base_dataset_path) {
+    auto res = ann::eval_memory::MakeFvecsBaseSource(*base_dataset_path);
+    if (!res.ok()) { std::cerr << res.status().ToString() << std::endl; return 1; }
+    source = std::move(res.value());
+    nx = source.rows;
+    config.dim = source.dim;
+  } else if (base_dataset_path) {
     auto load_res = LoadFvecs(*base_dataset_path);
     if (!load_res.ok()) {
       std::cerr << load_res.status().ToString() << std::endl;
@@ -202,6 +215,7 @@ int main(int argc, char** argv) {
   } else {
     nx = 64;
     X = GenerateRandom(nx, config.dim, config.seed);
+    if (ssd) source = ann::eval_memory::MakeResidentBaseSource(std::move(X));
     std::cout << "[WARN] No dataset supplied; building synthetic index." << std::endl;
   }
 
@@ -228,7 +242,9 @@ int main(int argc, char** argv) {
   double whitening_ms = 0.0;
   if (config.use_whitening) {
     Timer fit_timer;
-    auto whiten_version_res = whitening->Fit(X.topRows(main_rows));
+    auto whiten_version_res = ssd
+        ? ann::eval_memory::FitWhiteningFromSourcePrefix(source, main_rows, kAddBlockRows, whitening)
+        : whitening->Fit(X.topRows(main_rows));
     if (!whiten_version_res.ok()) {
       std::cerr << whiten_version_res.status().ToString() << std::endl;
       return 1;
@@ -238,8 +254,17 @@ int main(int argc, char** argv) {
   }
 
   MatrixRM X_index_space;
+  std::optional<ann::eval::run_eval::BatchIO> io;
+  if (ssd) io.emplace();
+  ann::eval::run_eval::BatchVectors vectors(ssd ? &*io : nullptr);
   double whitening_transform_ms = 0.0;
-  if (config.use_whitening) {
+  if (ssd) {
+    Timer transform_timer;
+    auto st = vectors.Populate(output_dir, source, main_rows, main_rows, kAddBlockRows,
+                               config, whitening, whiten_version, nullptr);
+    if (!st.ok()) { std::cerr << st.ToString() << std::endl; return 1; }
+    whitening_transform_ms = transform_timer.ElapsedMillis();
+  } else if (config.use_whitening) {
     Timer transform_timer;
     auto xw_res = whitening->TransformBatch(X.topRows(main_rows), whiten_version);
     if (!xw_res.ok()) {
@@ -251,18 +276,20 @@ int main(int argc, char** argv) {
   } else {
     X_index_space = X.topRows(main_rows);
   }
-  if (config.use_cosine) {
+  if (!ssd && config.use_cosine) {
     NormalizeRowsL2(&X_index_space);
   }
 
   std::vector<DocId> main_ids(static_cast<size_t>(main_rows));
   std::iota(main_ids.begin(), main_ids.end(), 0);
-  auto main_ivf = CreateIVFIndex();
+  auto main_ivf = ssd ? CreateBatchSSDMainIndex(nx) : CreateIVFIndex();
   Timer build_timer;
-  auto main_version_res = main_ivf->Build(X_index_space.topRows(main_rows),
+  const auto view = ann::eval::run_eval::MainView(ssd ? &vectors : nullptr, X_index_space, main_rows);
+  auto main_version_res = main_ivf->Build(view,
                                           main_ids,
                                           ivf_params,
                                           0);
+  if (ssd) std::vector<DocId>().swap(main_ids);
   if (!main_version_res.ok()) {
     std::cerr << main_version_res.status().ToString() << std::endl;
     return 1;
@@ -272,7 +299,7 @@ int main(int argc, char** argv) {
 
   Timer add_timer;
   const Status add_status = AddRangeToIndex(main_ivf,
-                                            X_index_space,
+                                            view,
                                             0,
                                             main_rows,
                                             config.dim,

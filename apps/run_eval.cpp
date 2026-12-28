@@ -5,6 +5,8 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -35,7 +37,8 @@
 #include "common/prebuilt_index.h"
 #include "common/timer.h"
 #include "common/types.h"
-#include "batch_gt_cache.h"
+#include "batch_vectors.h"
+#include "batch_io.h"
 #include "eval_memory.h"
 #include "eval/eval_counter.h"
 #include "eval/eval_output.h"
@@ -439,17 +442,18 @@ uint32_t ResolveRouteExactRerankCandidates(const Config& config, const SearchRou
 }
 
 Status AddRangeToIndex(const std::shared_ptr<IVFIndex>& ivf,
-                       const MatrixRM& x_whitened,
+                       Eigen::Ref<const MatrixRM> x_whitened,
                        uint32_t begin,
                        uint32_t end,
                        uint32_t dim,
                        const VersionSet& versions,
                        IngestProfiling* profiling = nullptr,
-                       const std::vector<int>* precomputed_assignments = nullptr) {
+                       const std::vector<int>* precomputed_assignments = nullptr,
+                       uint32_t origin = 0) {
   if (!ivf) {
     return Status::InvalidArgument("AddRangeToIndex: null ivf");
   }
-  if (begin > end || end > static_cast<uint32_t>(x_whitened.rows())) {
+  if (begin < origin || begin > end || end - origin > static_cast<uint32_t>(x_whitened.rows())) {
     return Status::InvalidArgument("AddRangeToIndex: invalid range");
   }
   if (precomputed_assignments != nullptr &&
@@ -472,7 +476,7 @@ Status AddRangeToIndex(const std::shared_ptr<IVFIndex>& ivf,
       rec.dim = dim;
       rec.versions = versions;
       rec.ivf_id = 0;
-      rec.x = x_whitened.row(static_cast<int64_t>(i)).transpose();
+      rec.x = x_whitened.row(i - origin).transpose();
       records.push_back(std::move(rec));
     }
     const double record_construction_us = record_construction_timer.ElapsedMicros();
@@ -511,11 +515,12 @@ Result<OnlinePQUpdateStats> AddRangeToIndexWithOnlinePQ(
     uint32_t end,
     uint32_t dim,
     const VersionSet& versions,
-    const OnlinePQUpdateOptions& options) {
+    const OnlinePQUpdateOptions& options,
+    uint32_t origin = 0) {
   if (!ivf) {
     return Status::InvalidArgument("AddRangeToIndexWithOnlinePQ: null ivf");
   }
-  if (begin > end || end > static_cast<uint32_t>(x_whitened.rows())) {
+  if (begin < origin || begin > end || end - origin > static_cast<uint32_t>(x_whitened.rows())) {
     return Status::InvalidArgument("AddRangeToIndexWithOnlinePQ: invalid range");
   }
   OnlinePQUpdateStats empty_stats;
@@ -536,7 +541,7 @@ Result<OnlinePQUpdateStats> AddRangeToIndexWithOnlinePQ(
     rec.dim = dim;
     rec.versions = versions;
     rec.ivf_id = 0;
-    rec.x = x_whitened.row(static_cast<int64_t>(i)).transpose();
+    rec.x = x_whitened.row(i - origin).transpose();
     records[static_cast<size_t>(offset)] = std::move(rec);
   }
   const double record_build_ms = record_timer.ElapsedMillis();
@@ -558,11 +563,12 @@ Result<OnlinePQUpdateStats> AddRangeToIndexWithOnlinePQSlidingWindow(
     uint32_t dim,
     const VersionSet& versions,
     const std::vector<DocId>& delete_doc_ids,
-    const OnlinePQUpdateOptions& options) {
+    const OnlinePQUpdateOptions& options,
+    uint32_t origin = 0) {
   if (!ivf) {
     return Status::InvalidArgument("AddRangeToIndexWithOnlinePQSlidingWindow: null ivf");
   }
-  if (begin > end || end > static_cast<uint32_t>(x_whitened.rows())) {
+  if (begin < origin || begin > end || end - origin > static_cast<uint32_t>(x_whitened.rows())) {
     return Status::InvalidArgument("AddRangeToIndexWithOnlinePQSlidingWindow: invalid range");
   }
 
@@ -579,14 +585,14 @@ Result<OnlinePQUpdateStats> AddRangeToIndexWithOnlinePQSlidingWindow(
     rec.dim = dim;
     rec.versions = versions;
     rec.ivf_id = 0;
-    rec.x = x_whitened.row(static_cast<int64_t>(i)).transpose();
+    rec.x = x_whitened.row(i - origin).transpose();
     records[static_cast<size_t>(offset)] = std::move(rec);
   }
   const double record_build_ms = record_timer.ElapsedMillis();
   AlignedVector<VectorRecord> delete_records;
   delete_records.reserve(delete_doc_ids.size());
   for (DocId doc_id : delete_doc_ids) {
-    if (static_cast<Eigen::Index>(doc_id) >= x_whitened.rows()) {
+    if (doc_id < origin || doc_id - origin >= x_whitened.rows()) {
       return Status::InvalidArgument(
           "AddRangeToIndexWithOnlinePQSlidingWindow: delete doc_id out of range");
     }
@@ -595,7 +601,7 @@ Result<OnlinePQUpdateStats> AddRangeToIndexWithOnlinePQSlidingWindow(
     rec.dim = dim;
     rec.versions = versions;
     rec.ivf_id = 0;
-    rec.x = x_whitened.row(static_cast<Eigen::Index>(doc_id)).transpose();
+    rec.x = x_whitened.row(doc_id - origin).transpose();
     delete_records.push_back(std::move(rec));
   }
   auto add_res = ivf->AddWithOnlinePQSlidingWindowRecords(records, delete_records, options);
@@ -653,11 +659,13 @@ Result<std::vector<std::vector<DocId>>> ExactSearchDocIdsBlockwise(
     Eigen::Ref<const MatrixRM> queries,
     Eigen::Ref<const MatrixRM> database,
     const std::vector<DocId>& doc_ids,
-    uint32_t topk) {
-  if (queries.cols() == 0 || database.cols() == 0) {
+    uint32_t topk,
+    const BatchVectors* ssd = nullptr) {
+  const Eigen::Index dim = ssd ? ssd->dim() : database.cols();
+  if (queries.cols() == 0 || dim == 0) {
     return Status::InvalidArgument("ExactSearchDocIdsBlockwise: empty matrices");
   }
-  if (queries.cols() != database.cols()) {
+  if (queries.cols() != dim) {
     return Status::InvalidArgument("ExactSearchDocIdsBlockwise: dimension mismatch");
   }
   if (queries.rows() == 0) {
@@ -679,19 +687,26 @@ Result<std::vector<std::vector<DocId>>> ExactSearchDocIdsBlockwise(
   const size_t block_rows =
       ResolveGroundTruthBlockRows(queries.rows(), queries.cols(), doc_ids.size());
 
+  MatrixRM block;
+  Eigen::VectorXf block_norms;
+  std::vector<size_t> order;
   for (size_t block_begin = 0; block_begin < doc_ids.size(); block_begin += block_rows) {
     const size_t block_count = std::min(block_rows, doc_ids.size() - block_begin);
-    MatrixRM block(static_cast<Eigen::Index>(block_count), database.cols());
-    Eigen::VectorXf block_norms(static_cast<Eigen::Index>(block_count));
-    for (size_t bi = 0; bi < block_count; ++bi) {
-      const DocId doc_id = doc_ids[block_begin + bi];
-      if (static_cast<Eigen::Index>(doc_id) >= database.rows()) {
-        return Status::InvalidArgument("ExactSearchDocIdsBlockwise: doc_id out of database range");
+    block_norms.resize(block_count);
+    if (ssd) {
+      auto status = ssd->Gather(doc_ids.data() + block_begin, block_count, &block, order);
+      if (!status.ok()) return status;
+      for (size_t bi = 0; bi < block_count; ++bi)
+        block_norms(bi) = block.row(bi).squaredNorm();
+    } else {
+      block.resize(block_count, dim);
+      for (size_t bi = 0; bi < block_count; ++bi) {
+        const DocId id = doc_ids[block_begin + bi];
+        if (id >= database.rows())
+          return Status::InvalidArgument("ExactSearchDocIdsBlockwise: doc_id out of database range");
+        block.row(bi) = database.row(id);
+        block_norms(bi) = block.row(bi).squaredNorm();
       }
-      block.row(static_cast<Eigen::Index>(bi)) =
-          database.row(static_cast<Eigen::Index>(doc_id));
-      block_norms(static_cast<Eigen::Index>(bi)) =
-          block.row(static_cast<Eigen::Index>(bi)).squaredNorm();
     }
 
     const MatrixRM dots = queries * block.transpose();
@@ -738,13 +753,9 @@ Result<std::vector<std::vector<DocId>>> ExactSearchDocIdsBlockwise(
   return all_ids;
 }
 
-Result<SearchResult> MergeTopK(const std::vector<SearchResult>& partial_results,
-                               uint32_t topk,
-                               bool exact_rerank_enable,
-                               const std::vector<uint32_t>& rerank_candidates_per_route,
-                               Eigen::Ref<const Eigen::VectorXf> query_whitened,
-                               const MatrixRM& base_whitened,
-                               const Eigen::VectorXf& base_norms) {
+SearchResult CollectCandidates(const std::vector<SearchResult>& partial_results,
+                               uint32_t topk, bool exact_rerank_enable,
+                               const std::vector<uint32_t>& rerank_candidates_per_route) {
   SearchResult out;
   if (partial_results.empty() || topk == 0) {
     return out;
@@ -805,6 +816,16 @@ Result<SearchResult> MergeTopK(const std::vector<SearchResult>& partial_results,
     merged.resize(write);
   }
 
+  out.topk = std::move(merged);
+  out.scanned_candidates = scanned;
+  return out;
+}
+
+template <class Rows>
+Result<SearchResult> MergeTopK(SearchResult out, uint32_t topk, bool exact_rerank_enable,
+                               Eigen::Ref<const Eigen::VectorXf> query_whitened,
+                               const Rows& base_whitened, const Eigen::VectorXf& base_norms) {
+  auto& merged = out.topk;
   auto approx_less = [](const Candidate& a, const Candidate& b) {
     if (a.approx_dist != b.approx_dist) {
       return a.approx_dist < b.approx_dist;
@@ -858,10 +879,10 @@ Result<SearchResult> MergeTopK(const std::vector<SearchResult>& partial_results,
     std::sort(merged.begin(), merged.end(), approx_less);
   }
 
-  out.topk = std::move(merged);
-  out.scanned_candidates = scanned;
   return out;
 }
+
+using RecordMemory = std::function<void(const std::string&, uint32_t, uint64_t)>;
 
 Result<EvalMetrics> EvaluateState(const Config& config,
                                   const MatrixRM& base_whitened,
@@ -881,8 +902,10 @@ Result<EvalMetrics> EvaluateState(const Config& config,
                                   const SearchParams& params,
                                   const std::vector<std::vector<DocId>>* cached_ground_truth = nullptr,
                                   std::vector<std::vector<DocId>>* ground_truth_out = nullptr,
-                                  BatchGTCache* batch_gt = nullptr) {
-  if (seen_rows == 0 || seen_rows > static_cast<uint32_t>(base_whitened.rows())) {
+                                  BatchGTCache* batch_gt = nullptr,
+                                  const BatchVectors* ssd = nullptr,
+                                  const RecordMemory& record = {}) {
+  if (seen_rows == 0 || seen_rows > (ssd ? ssd->end : base_whitened.rows())) {
     return Status::InvalidArgument("EvaluateState: invalid seen_rows");
   }
   if (seen_rows > static_cast<uint32_t>(base_norms.size())) {
@@ -899,25 +922,43 @@ Result<EvalMetrics> EvaluateState(const Config& config,
   std::vector<std::vector<DocId>> ground_truth_storage;
   const std::vector<std::vector<DocId>>* ground_truth = cached_ground_truth;
   if (compute_ground_truth && ground_truth == nullptr) {
+    if (ssd || batch_gt) record("before_gt", seen_rows, 0);
     auto main_doc_ids_res = main_ivf->SnapshotDocIds(main_versions);
     if (!main_doc_ids_res.ok()) {
       return main_doc_ids_res.status();
     }
 
+    const bool need_exact = !batch_gt || batch_gt->preparing;
+    const bool mask_only = ssd && !need_exact;
+    size_t live_rows = 0;
     std::vector<DocId> searchable_doc_ids;
-    searchable_doc_ids.reserve(main_doc_ids_res.value().size() +
-                               (frozen_delta.has_value() ? frozen_delta->rows : 0u) +
-                               (active_delta.has_value() ? active_delta->rows : 0u));
+    if (!mask_only) {
+      searchable_doc_ids.reserve(main_doc_ids_res.value().size() +
+                                 (frozen_delta.has_value() ? frozen_delta->rows : 0u) +
+                                 (active_delta.has_value() ? active_delta->rows : 0u));
+    }
     std::unordered_set<DocId> searchable_seen;
-    searchable_seen.reserve(searchable_doc_ids.capacity() * 2 + 1);
+    std::vector<uint8_t> bitmap;
+    if (ssd) bitmap.resize((size_t(seen_rows) + 7) / 8);
+    else searchable_seen.reserve(searchable_doc_ids.capacity() * 2 + 1);
     auto append_unique = [&](const std::vector<DocId>& doc_ids) -> Status {
       for (DocId doc_id : doc_ids) {
         if (doc_id >= seen_rows) {
           return Status::InvalidArgument("EvaluateState: route doc_id exceeds seen_rows");
         }
-        if (searchable_seen.insert(doc_id).second) {
-          searchable_doc_ids.push_back(doc_id);
+        if (ssd) {
+          auto& byte = bitmap[doc_id / 8];
+          const uint8_t bit = 1u << (doc_id % 8);
+          if (byte & bit) continue;
+          byte |= bit;
+          if (mask_only) {
+            ++live_rows;
+            continue;
+          }
+        } else if (!searchable_seen.insert(doc_id).second) {
+          continue;
         }
+        searchable_doc_ids.push_back(doc_id);
       }
       return Status::OK();
     };
@@ -926,6 +967,7 @@ Result<EvalMetrics> EvaluateState(const Config& config,
     if (!append_main.ok()) {
       return append_main;
     }
+    if (ssd) std::vector<DocId>().swap(main_doc_ids_res.value());
     if (frozen_delta.has_value() && frozen_delta->rows > 0 && frozen_delta->ivf) {
       auto frozen_doc_ids_res = frozen_delta->ivf->SnapshotDocIds(frozen_delta->versions);
       if (!frozen_doc_ids_res.ok()) {
@@ -946,27 +988,33 @@ Result<EvalMetrics> EvaluateState(const Config& config,
         return append_active;
       }
     }
-    if (searchable_doc_ids.empty()) {
+    if (!mask_only) live_rows = searchable_doc_ids.size();
+    if (!live_rows) {
       return Status::InvalidArgument("EvaluateState: no searchable docs");
     }
 
-    if (!batch_gt || batch_gt->preparing) {
+    if (need_exact) {
       auto gt_res = ExactSearchDocIdsBlockwise(
-          queries_whitened, base_whitened, searchable_doc_ids, config.topk);
+          queries_whitened, base_whitened, searchable_doc_ids, config.topk, ssd);
       if (!gt_res.ok()) return gt_res.status();
       ground_truth_storage = std::move(gt_res.value());
     }
     if (batch_gt) {
       if (batch_gt->preparing) batch_gt->last = std::move(ground_truth_storage);
+      if (!ssd) {
+        bitmap.resize((size_t(seen_rows) + 7) / 8);
+        for (DocId id : searchable_doc_ids) bitmap[id / 8] |= 1u << (id % 8);
+      }
       auto status = batch_gt->Transfer(seen_rows, whitening_version, base_whitened,
-                                       queries_whitened, config.topk, searchable_doc_ids,
-                                       searchable_seen);
+                                       queries_whitened, config.topk, live_rows, bitmap,
+                                       ssd ? &ssd->prefix : nullptr);
       if (!status.ok()) return status;
-      if (batch_gt->preparing) return EvalMetrics{};
       ground_truth = &batch_gt->last;
     } else {
       ground_truth = &ground_truth_storage;
     }
+    if (ssd || batch_gt) record("after_gt", seen_rows, 0);
+    if (batch_gt && batch_gt->preparing) return EvalMetrics{};
     if (ground_truth_out != nullptr) *ground_truth_out = *ground_truth;
   }
   if (compute_ground_truth &&
@@ -1012,8 +1060,10 @@ Result<EvalMetrics> EvaluateState(const Config& config,
   Status error_status;
 
   MatrixRM queries_whitened_runtime(queries_raw.rows(), queries_raw.cols());
+  // Also bound scan traces when miss diagnostics are enabled.
+  const uint32_t query_block = ssd ? std::min(nq, 256u) : nq;
   std::vector<std::vector<SearchResult>> route_results(
-      nq, std::vector<SearchResult>(route_count));
+      query_block, std::vector<SearchResult>(route_count));
   std::vector<double> route_search_ms(static_cast<size_t>(nq) * route_count, 0.0);
   std::vector<double> route_scanned_candidates(static_cast<size_t>(nq) * route_count, 0.0);
   std::vector<double> pq_lut_build_us(nq, 0.0);
@@ -1060,37 +1110,6 @@ Result<EvalMetrics> EvaluateState(const Config& config,
     return error_status;
   }
 
-  for (uint32_t ri = 0; ri < route_count; ++ri) {
-    Timer route_timer;
-    auto sres_batch = routes[static_cast<size_t>(ri)].ivf->SearchBatch(
-        queries_whitened_runtime,
-        route_topks[static_cast<size_t>(ri)],
-        route_nprobes[static_cast<size_t>(ri)],
-        routes[static_cast<size_t>(ri)].versions,
-        routes[static_cast<size_t>(ri)].from_new,
-        compute_ground_truth && config.enable_miss_diag);
-    route_wall_ms[static_cast<size_t>(ri)] = route_timer.ElapsedMillis();
-    if (!sres_batch.ok()) {
-      return sres_batch.status();
-    }
-    std::vector<SearchResult> route_batch = std::move(sres_batch.value());
-    if (route_batch.size() != static_cast<size_t>(nq)) {
-      return Status::InvalidArgument("EvaluateState: route batch result size mismatch");
-    }
-    const double per_query_route_ms =
-        nq > 0 ? (route_wall_ms[static_cast<size_t>(ri)] / static_cast<double>(nq)) : 0.0;
-    for (uint32_t qi = 0; qi < nq; ++qi) {
-      const size_t idx = static_cast<size_t>(qi) * route_count + static_cast<size_t>(ri);
-      pq_lut_build_us[static_cast<size_t>(qi)] += route_batch[static_cast<size_t>(qi)].pq_lut_build_us;
-      pq_adc_scan_us[static_cast<size_t>(qi)] += route_batch[static_cast<size_t>(qi)].pq_adc_scan_us;
-      route_results[static_cast<size_t>(qi)][static_cast<size_t>(ri)] =
-          std::move(route_batch[static_cast<size_t>(qi)]);
-      route_scanned_candidates[idx] = static_cast<double>(
-          route_results[static_cast<size_t>(qi)][static_cast<size_t>(ri)].scanned_candidates);
-      route_search_ms[idx] = per_query_route_ms;
-    }
-  }
-
   uint32_t main_route_queries = nq;
   uint32_t active_delta_route_queries = 0;
   uint32_t frozen_delta_route_queries = 0;
@@ -1102,69 +1121,8 @@ Result<EvalMetrics> EvaluateState(const Config& config,
     }
   }
 
-  Timer merge_wall_timer;
   std::atomic<uint64_t> rerank_topk_main_total_atomic{0};
   std::atomic<uint64_t> rerank_topk_delta_total_atomic{0};
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
-#endif
-  for (int64_t qi = 0; qi < static_cast<int64_t>(nq); ++qi) {
-    if (failed.load()) {
-      continue;
-    }
-    Eigen::VectorXf q = queries_whitened_runtime.row(static_cast<Eigen::Index>(qi)).transpose();
-    Timer merge_timer;
-    auto merged_res = MergeTopK(route_results[static_cast<size_t>(qi)],
-                                params.topk,
-                                enable_exact_rerank,
-                                route_rerank_candidates,
-                                q,
-                                base_whitened,
-                                base_norms);
-    if (!merged_res.ok()) {
-      std::lock_guard<std::mutex> lock(error_mu);
-      if (!failed.exchange(true)) {
-        error_status = merged_res.status();
-      }
-      continue;
-    }
-    SearchResult merged = merged_res.value();
-    const double merge_elapsed = merge_timer.ElapsedMillis();
-    double route_search_max = 0.0;
-    for (uint32_t ri = 0; ri < route_count; ++ri) {
-      route_search_max = std::max(
-          route_search_max,
-          route_search_ms[static_cast<size_t>(qi) * route_count + static_cast<size_t>(ri)]);
-    }
-    const double q_search_ms = route_search_max + merge_elapsed;
-    max_route_search_ms[static_cast<size_t>(qi)] = route_search_max;
-    merge_topk_ms[static_cast<size_t>(qi)] = merge_elapsed;
-    std::vector<DocId> row;
-    row.reserve(merged.topk.size());
-    for (const auto& cand : merged.topk) {
-      row.push_back(cand.doc_id);
-      if (config.enable_rerank_source_diag) {
-        if (cand.from_new == 1) {
-          rerank_topk_delta_total_atomic.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          rerank_topk_main_total_atomic.fetch_add(1, std::memory_order_relaxed);
-        }
-      }
-    }
-    predictions[static_cast<size_t>(qi)] = std::move(row);
-    search_ms[static_cast<size_t>(qi)] = q_search_ms;
-    total_ms[static_cast<size_t>(qi)] = whitening_ms[static_cast<size_t>(qi)] + q_search_ms;
-    scanned_counts[static_cast<size_t>(qi)] = static_cast<double>(merged.scanned_candidates);
-  }
-  merge_wall_ms = merge_wall_timer.ElapsedMillis();
-  if (failed.load()) {
-    return error_status;
-  }
-  const uint64_t rerank_topk_main_total =
-      rerank_topk_main_total_atomic.load(std::memory_order_relaxed);
-  const uint64_t rerank_topk_delta_total =
-      rerank_topk_delta_total_atomic.load(std::memory_order_relaxed);
-
   uint64_t gt_total = 0;
   uint64_t gt_probed = 0;
   uint64_t gt_hit_and_probed = 0;
@@ -1175,16 +1133,116 @@ Result<EvalMetrics> EvaluateState(const Config& config,
   double pq_rank_loss_sum = 0.0;
   uint64_t pq_rank_loss_count = 0;
   std::vector<std::string> worst_queries;
-  if (compute_ground_truth && config.enable_miss_diag) {
-    struct QueryMissDiag {
-      double recall{0.0};
-      uint32_t misses{0};
-      std::string summary;
-    };
-    std::vector<QueryMissDiag> query_diags;
-    query_diags.reserve(nq);
+  struct QueryMissDiag {
+    double recall{0.0};
+    uint32_t misses{0};
+    std::string summary;
+  };
+  std::vector<QueryMissDiag> query_diags;
+  const bool diagnose = compute_ground_truth && config.enable_miss_diag;
+  if (diagnose) query_diags.reserve(nq);
+  double diagnostic_ms = 0.0;
+  std::optional<RerankRows> rerank_rows;
+  std::vector<SearchResult> pools;
+  if (ssd && enable_exact_rerank) rerank_rows.emplace(*ssd);
+  for (uint32_t begin = 0; begin < nq; begin += query_block) {
+    const uint32_t count = std::min(query_block, nq - begin);
+    for (uint32_t ri = 0; ri < route_count; ++ri) {
+      Timer route_timer;
+      auto sres_batch = routes[static_cast<size_t>(ri)].ivf->SearchBatch(
+          queries_whitened_runtime.middleRows(begin, count),
+          route_topks[static_cast<size_t>(ri)],
+          route_nprobes[static_cast<size_t>(ri)],
+          routes[static_cast<size_t>(ri)].versions,
+          routes[static_cast<size_t>(ri)].from_new,
+          diagnose);
+      const double elapsed = route_timer.ElapsedMillis();
+      route_wall_ms[ri] += elapsed;
+      if (!sres_batch.ok()) {
+        return sres_batch.status();
+      }
+      std::vector<SearchResult> route_batch = std::move(sres_batch.value());
+      if (route_batch.size() != count) {
+        return Status::InvalidArgument("EvaluateState: route batch result size mismatch");
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t qi = begin + i;
+        const size_t idx = static_cast<size_t>(qi) * route_count + static_cast<size_t>(ri);
+        pq_lut_build_us[static_cast<size_t>(qi)] += route_batch[i].pq_lut_build_us;
+        pq_adc_scan_us[static_cast<size_t>(qi)] += route_batch[i].pq_adc_scan_us;
+        route_results[i][static_cast<size_t>(ri)] =
+            std::move(route_batch[i]);
+        route_scanned_candidates[idx] = static_cast<double>(
+            route_results[i][static_cast<size_t>(ri)].scanned_candidates);
+      }
+    }
 
-    for (uint32_t qi = 0; qi < nq; ++qi) {
+    Timer merge_wall_timer;
+    auto collect = [&](size_t qi) {
+      return CollectCandidates(route_results[qi - begin], params.topk, enable_exact_rerank,
+                               route_rerank_candidates);
+    };
+    auto rerank = [&](int64_t qi, const auto& rows, const auto& get_pool, double prepare_ms) {
+      if (failed.load()) {
+        return;
+      }
+      Eigen::VectorXf q = queries_whitened_runtime.row(static_cast<Eigen::Index>(qi)).transpose();
+      Timer merge_timer;
+      auto merged_res = MergeTopK(get_pool(qi), params.topk, enable_exact_rerank, q,
+                                  rows, base_norms);
+      if (!merged_res.ok()) {
+        std::lock_guard<std::mutex> lock(error_mu);
+        if (!failed.exchange(true)) {
+          error_status = merged_res.status();
+        }
+        return;
+      }
+      SearchResult merged = merged_res.value();
+      const double merge_elapsed = merge_timer.ElapsedMillis() + prepare_ms;
+      merge_topk_ms[static_cast<size_t>(qi)] = merge_elapsed;
+      std::vector<DocId> row;
+      row.reserve(merged.topk.size());
+      for (const auto& cand : merged.topk) {
+        row.push_back(cand.doc_id);
+        if (config.enable_rerank_source_diag) {
+          if (cand.from_new == 1) {
+            rerank_topk_delta_total_atomic.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            rerank_topk_main_total_atomic.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      }
+      predictions[static_cast<size_t>(qi)] = std::move(row);
+      scanned_counts[static_cast<size_t>(qi)] = static_cast<double>(merged.scanned_candidates);
+    };
+    if (rerank_rows) {
+      Timer prepare;
+      pools.resize(count);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for (int64_t i = 0; i < count; ++i)
+        pools[i] = collect(begin + i);
+      rerank_rows->Fetch(pools);
+      const double prepare_ms = prepare.ElapsedMillis() / count;
+      auto take = [&](size_t qi) { return std::move(pools[qi - begin]); };
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+      for (int64_t i = 0; i < count; ++i)
+        rerank(begin + i, *rerank_rows, take, prepare_ms);
+    } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+      for (int64_t i = 0; i < count; ++i)
+        rerank(begin + i, base_whitened, collect, 0.0);
+    }
+    merge_wall_ms += merge_wall_timer.ElapsedMillis();
+    if (failed.load()) return error_status;
+    if (!diagnose) continue;
+    Timer diag_timer;
+    for (uint32_t qi = begin; qi < begin + count; ++qi) {
       const auto& gt_row = (*ground_truth)[static_cast<size_t>(qi)];
       if (gt_row.empty()) {
         continue;
@@ -1194,12 +1252,12 @@ Result<EvalMetrics> EvaluateState(const Config& config,
       size_t scanned_reserve = 0;
       for (uint32_t ri = 0; ri < route_count; ++ri) {
         scanned_reserve +=
-            route_results[static_cast<size_t>(qi)][static_cast<size_t>(ri)].scanned_doc_ids.size();
+            route_results[qi - begin][static_cast<size_t>(ri)].scanned_doc_ids.size();
       }
       std::unordered_map<DocId, float> approx_by_doc;
       approx_by_doc.reserve(scanned_reserve * 2 + 1);
       for (uint32_t ri = 0; ri < route_count; ++ri) {
-        const SearchResult& rr = route_results[static_cast<size_t>(qi)][static_cast<size_t>(ri)];
+        const SearchResult& rr = route_results[qi - begin][static_cast<size_t>(ri)];
         const size_t n = std::min(rr.scanned_doc_ids.size(), rr.scanned_approx_dists.size());
         for (size_t si = 0; si < n; ++si) {
           const DocId doc = rr.scanned_doc_ids[si];
@@ -1221,7 +1279,9 @@ Result<EvalMetrics> EvaluateState(const Config& config,
       for (const auto& kv : approx_by_doc) {
         approx_ranked.push_back({kv.second, kv.first});
         const Eigen::Index doc_idx = static_cast<Eigen::Index>(kv.first);
-        const float dot = base_whitened.row(doc_idx).dot(qv);
+        const float dot = !ssd ? base_whitened.row(doc_idx).dot(qv)
+            : doc_idx < ssd->main.rows() ? ssd->main.view().row(doc_idx).dot(qv)
+                                         : ssd->DeltaRow(doc_idx).dot(qv);
         exact_ranked.push_back(
             {SquaredL2FromNormDot(qnorm, base_norms(doc_idx), dot), kv.first});
       }
@@ -1326,7 +1386,14 @@ Result<EvalMetrics> EvaluateState(const Config& config,
         });
       }
     }
-
+    diagnostic_ms += diag_timer.ElapsedMillis();
+  }
+  const double query_wall_ms = ssd ? whitening_wall_timer.ElapsedMillis() - diagnostic_ms : 0.0;
+  const uint64_t rerank_topk_main_total =
+      rerank_topk_main_total_atomic.load(std::memory_order_relaxed);
+  const uint64_t rerank_topk_delta_total =
+      rerank_topk_delta_total_atomic.load(std::memory_order_relaxed);
+  if (diagnose) {
     std::sort(query_diags.begin(), query_diags.end(),
               [](const QueryMissDiag& a, const QueryMissDiag& b) {
                 if (a.recall != b.recall) {
@@ -1347,6 +1414,14 @@ Result<EvalMetrics> EvaluateState(const Config& config,
                                                                route_wall_ms.end());
   const double wall_elapsed_no_merge_ms = whitening_wall_ms + slowest_route_wall_ms;
   const double wall_elapsed_with_merge_ms = wall_elapsed_no_merge_ms + merge_wall_ms;
+  // Preserve the original whole-evaluation route averages across SSD blocks.
+  for (size_t qi = 0; qi < nq; ++qi) {
+    max_route_search_ms[qi] = slowest_route_wall_ms / nq;
+    search_ms[qi] = max_route_search_ms[qi] + merge_topk_ms[qi];
+    total_ms[qi] = whitening_ms[qi] + search_ms[qi];
+    for (size_t ri = 0; ri < route_count; ++ri)
+      route_search_ms[qi * route_count + ri] = route_wall_ms[ri] / nq;
+  }
 
   RecallAgeMetrics age_metrics;
   double recall = 0.0;
@@ -1435,6 +1510,7 @@ Result<EvalMetrics> EvaluateState(const Config& config,
   metrics.scanned_p99 = scanned_p99;
   metrics.scanned_max = scanned_max;
   metrics.query_eval_ms = wall_elapsed_with_merge_ms;
+  metrics.query_wall_ms = query_wall_ms;
   metrics.query_count = nq;
   metrics.main_route_queries = main_route_queries;
   metrics.active_delta_route_queries = active_delta_route_queries;
@@ -1556,6 +1632,16 @@ int main(int argc, char** argv) {
     return 1;
   }
   Config config = config_res.value();
+  std::optional<BatchIO> io;
+  std::unique_ptr<BatchVectors> ssd, rebuilding;
+  if (config.main_vector_storage == "ssd") {
+    if (config.streaming_mode != "batch" || !config.pq_enable) {
+      std::cerr << "SSD Main storage requires batch mode and IVF-PQ" << std::endl;
+      return 1;
+    }
+    io.emplace();
+    ssd = std::make_unique<BatchVectors>(&*io);
+  }
   if (!config.nprobe_sweep.empty()) config.nprobe = config.nprobe_sweep.front();
   std::cout << "Loaded " << config.ToString() << std::endl;
 
@@ -1756,8 +1842,25 @@ int main(int argc, char** argv) {
   ivf_params.pq_codes_subquantizer_major = config.pq_codes_subquantizer_major;
   ivf_params.defer_pq_stats_to_add = true;
 
+  auto output_paths = ann::eval::BuildRunEvalOutputPaths(
+      config_path, base_dataset_path, dataset_label);
+  if (ssd) {
+    output_paths.results_dir /= prepare_batch ? "ssd_prepare" : load_batch ? "ssd_load" : "ssd";
+    std::error_code ec;
+    std::filesystem::create_directories(output_paths.results_dir, ec);
+    if (ec) {
+      std::cerr << "Results directory " << output_paths.results_dir << ": " << ec.message() << std::endl;
+      return 1;
+    }
+    output_paths.result_path = output_paths.results_dir / "online_eval.json";
+    output_paths.memory_trace_path = output_paths.results_dir / "memory_trace.json";
+    std::cout << "[SSD] results directory " << output_paths.results_dir << std::endl;
+  } else if (prepare_batch) {
+    output_paths.memory_trace_path = output_paths.results_dir / "memory_trace_prepare.json";
+  }
+  const auto& memory_trace_path = output_paths.memory_trace_path;
   auto whitening = CreateWhiteningModel();
-  auto main_ivf = CreateIVFIndex();
+  auto main_ivf = ssd ? CreateBatchSSDMainIndex(nx) : CreateIVFIndex();
   VersionId whiten_version = 0;
   VersionSet main_versions{};
   MatrixRM X_whitened;
@@ -1781,7 +1884,7 @@ int main(int argc, char** argv) {
                 << std::endl;
       return 1;
     }
-    auto cache_res = LoadFinalStateCache(config.final_state_cache_path);
+    auto cache_res = LoadFinalStateCache(config.final_state_cache_path, bool(ssd));
     if (!cache_res.ok()) {
       std::cerr << cache_res.status().ToString() << std::endl;
       return 1;
@@ -1814,7 +1917,25 @@ int main(int argc, char** argv) {
     }
     whiten_version = meta.whiten_version;
     main_versions = VersionSet{meta.whiten_version, meta.main_index_version};
-    if (loaded_final_state_cache->whitened_vectors.rows() == meta.seen_rows) {
+    if (ssd) {
+      std::vector<uint8_t>().swap(loaded_final_state_cache->main_index);
+      const auto path = std::filesystem::path(config.final_state_cache_path) / "whitened_vectors.bin";
+      std::ifstream cached;
+      if (std::filesystem::exists(path)) {
+        cached.open(path, std::ios::binary);
+        uint32_t rows, dim;
+        if (!final_state_cache_internal::ReadValue(cached, &rows) ||
+            !final_state_cache_internal::ReadValue(cached, &dim) ||
+            rows != meta.seen_rows || dim != meta.dim) {
+          std::cerr << "Invalid dense final-state vector header" << std::endl;
+          return 1;
+        }
+      }
+      auto st = ssd->Populate(output_paths.results_dir, base_source, meta.main_rows, meta.seen_rows,
+                              kAddBlockRows, config, whitening, whiten_version, &X_whitened_norms,
+                              nullptr, 0, cached.is_open() ? &cached : nullptr);
+      if (!st.ok()) { std::cerr << st.ToString() << std::endl; return 1; }
+    } else if (loaded_final_state_cache->whitened_vectors.rows() == meta.seen_rows) {
       X_whitened = loaded_final_state_cache->whitened_vectors;
     } else {
       std::cout << "[FINAL_STATE_CACHE] cached vectors absent; regenerating whitened base vectors"
@@ -1824,7 +1945,7 @@ int main(int argc, char** argv) {
           whiten_version, whitening, config.use_cosine, &X_whitened);
       if (!vector_status.ok()) { std::cerr << vector_status.ToString() << std::endl; return 1; }
     }
-    X_whitened_norms = X_whitened.rowwise().squaredNorm();
+    if (!ssd) X_whitened_norms = X_whitened.rowwise().squaredNorm();
     next_insert_idx = meta.seen_rows;
     main_rows_current = meta.main_rows;
     if (meta.has_active) {
@@ -1842,6 +1963,10 @@ int main(int argc, char** argv) {
       frozen_delta = DeltaShard{delta_index,
           VersionSet{meta.frozen_whiten_version, meta.frozen_index_version},
           meta.frozen_rows, meta.frozen_shard_id};
+    }
+    if (ssd) {
+      std::vector<uint8_t>().swap(loaded_final_state_cache->active_index);
+      std::vector<uint8_t>().swap(loaded_final_state_cache->frozen_index);
     }
     std::vector<DocId> indexed_ids;
     auto append_indexed_ids = [&](const std::shared_ptr<IVFIndex>& ivf,
@@ -1890,10 +2015,21 @@ int main(int argc, char** argv) {
   }
 
   ann::eval_memory::MemoryTraceRecorder memory_trace;
+  auto delta_bytes = [&]() {
+    return ssd->DeltaBytes() + (rebuilding ? rebuilding->DeltaBytes() : 0);
+  };
+  auto storage_fields = [&]() -> std::string {
+    if (!ssd) return {};
+    return io->Sample(ssd->main.bytes(), rebuilding ? rebuilding->main.bytes() : 0, delta_bytes());
+  };
+  // Estimating IVF memory walks every list entry. In Batch, only a successful
+  // merge or a rebuild can change the published Main between samples.
+  std::vector<ann::eval_memory::MemoryComponent> main_components;
   auto collect_memory_components = [&]() {
     std::vector<ann::eval_memory::MemoryComponent> components;
     components.push_back({"base.raw_resident", base_source.ResidentBytes()});
-    components.push_back({"base.whitened_matrix", ann::eval_memory::MatrixBytes(X_whitened)});
+    if (ssd) components.push_back({"delta.whitened_matrix", delta_bytes()});
+    else components.push_back({"base.whitened_matrix", ann::eval_memory::MatrixBytes(X_whitened)});
     components.push_back({"base.whitened_norms", ann::eval_memory::VectorBytes(X_whitened_norms)});
     components.push_back({"query.raw", ann::eval_memory::MatrixBytes(Q)});
     components.push_back({"query.whitened", ann::eval_memory::MatrixBytes(Q_whitened)});
@@ -1904,7 +2040,13 @@ int main(int argc, char** argv) {
     components.push_back({"whitening.model_versions_estimate",
                           static_cast<uint64_t>(whitening_version_count_estimate) *
                               whitening_version_bytes});
-    ann::eval_memory::AddIVFMemoryComponents("main", main_ivf, main_versions, &components);
+    if (ssd) {
+      if (main_components.empty())
+        ann::eval_memory::AddIVFMemoryComponents("main", main_ivf, main_versions, &main_components);
+      components.insert(components.end(), main_components.begin(), main_components.end());
+    } else {
+      ann::eval_memory::AddIVFMemoryComponents("main", main_ivf, main_versions, &components);
+    }
     if (active_delta.has_value()) {
       ann::eval_memory::AddIVFMemoryComponents(
           "active_delta", active_delta->ivf, active_delta->versions, &components);
@@ -1921,7 +2063,7 @@ int main(int argc, char** argv) {
     memory_trace.Record(stage,
                         active_rows,
                         collect_memory_components(),
-                        transient_estimate_bytes);
+                        transient_estimate_bytes, storage_fields());
   };
   record_memory("after_dataset_load", 0);
 
@@ -2020,8 +2162,10 @@ int main(int argc, char** argv) {
 
   if (!load_final_state_cache) {
     Timer init_transform_timer;
-    Status init_transform_status =
-        ann::eval_memory::TransformSourcePrefixToIndexSpace(base_source,
+    Status init_transform_status = ssd
+        ? ssd->Populate(output_paths.results_dir, base_source, main_rows_initial, init_visible_rows,
+                        kAddBlockRows, config, whitening, whiten_version, &X_whitened_norms)
+        : ann::eval_memory::TransformSourcePrefixToIndexSpace(base_source,
                                                             init_visible_rows,
                                                             kAddBlockRows,
                                                             config.use_whitening,
@@ -2033,7 +2177,7 @@ int main(int argc, char** argv) {
       std::cerr << init_transform_status.ToString() << std::endl;
       return 1;
     }
-    X_whitened_norms = X_whitened.rowwise().squaredNorm();
+    if (!ssd) X_whitened_norms = X_whitened.rowwise().squaredNorm();
     init_whitening_transform_ms = init_transform_timer.ElapsedMillis();
   }
   record_memory("after_initial_base_transform",
@@ -2056,7 +2200,8 @@ int main(int argc, char** argv) {
     std::vector<DocId> main_ids(static_cast<size_t>(main_rows_initial));
     std::iota(main_ids.begin(), main_ids.end(), 0);
     Timer init_build_timer;
-    auto main_version_res = main_ivf->Build(X_whitened.topRows(main_rows_initial),
+    const auto main_view = MainView(ssd.get(), X_whitened, main_rows_initial);
+    auto main_version_res = main_ivf->Build(main_view,
                                             main_ids,
                                             ivf_params,
                                             0);
@@ -2065,6 +2210,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     init_main_build_ms = init_build_timer.ElapsedMillis();
+    if (ssd) std::vector<DocId>().swap(main_ids);
     main_versions = VersionSet{whiten_version, main_version_res.value()};
     auto init_build_profile_res = main_ivf->GetBuildProfiling(main_versions);
     if (init_build_profile_res.ok()) {
@@ -2092,7 +2238,7 @@ int main(int argc, char** argv) {
     }
     Timer init_add_timer;
     Status add_main = AddRangeToIndex(main_ivf,
-                                      X_whitened,
+                                      main_view,
                                       0,
                                       main_rows_initial,
                                       config.dim,
@@ -2109,6 +2255,9 @@ int main(int argc, char** argv) {
               << ", assignment_us=" << initial_main_ingest_profile.assignment_us
               << std::endl;
   }
+  if (ssd) {
+    ssd->main.SetRandomAccess(true);
+  }
   if (prepare_batch) {
     PrebuiltMainIndexMetadata meta;
     meta.dim = config.dim;
@@ -2119,8 +2268,8 @@ int main(int argc, char** argv) {
     meta.use_whitening = config.use_whitening;
     meta.config_path = config_path;
     meta.dataset_path = base_dataset_path.value_or("synthetic");
-    auto status = SaveBatchMain(config.batch_cache_dir, meta, *main_ivf, *whitening,
-                                &batch_main_fingerprint);
+    auto status = SaveBatchMain(config.batch_cache_dir, meta, main_ivf, *whitening,
+                                &batch_main_fingerprint, bool(ssd));
     if (!status.ok()) {
       std::cerr << status.ToString() << std::endl;
       return 1;
@@ -2161,7 +2310,8 @@ int main(int argc, char** argv) {
   merge_options.assignment_lambda = config.merge_assignment_lambda;
   if (config.enable_streaming && rows_after_main > 0 && !load_final_state_cache) {
     // Train delta with the reserved window, then preload the same window as existing delta docs.
-    auto delta_train = X_whitened.middleRows(main_rows_initial, delta_train_rows);
+    const auto& seed = ssd ? ssd->active : X_whitened;
+    auto delta_train = seed.middleRows(ssd ? 0 : main_rows_initial, delta_train_rows);
     IVFParams delta_params = ivf_params;
     delta_params.nlist = std::max(1u, delta_ivf_nlist);
     delta_params.kmeans_iterations = kDeltaKMeansIterationsDefault;
@@ -2172,12 +2322,13 @@ int main(int argc, char** argv) {
     }
     active_delta = active_res.value();
     const Status add_delta_seed = AddRangeToIndex(active_delta->ivf,
-                                                  X_whitened,
+                                                  seed,
                                                   main_rows_initial,
                                                   stream_start_idx,
                                                   config.dim,
                                                   active_delta->versions,
-                                                  &initial_delta_seed_ingest_profile);
+                                                  &initial_delta_seed_ingest_profile, nullptr,
+                                                  ssd ? main_rows_initial : 0);
     if (!add_delta_seed.ok()) {
       std::cerr << add_delta_seed.ToString() << std::endl;
       return 1;
@@ -2214,7 +2365,9 @@ int main(int argc, char** argv) {
       return 0.0;
     }
     const uint32_t train_begin = pending_active_train_begin;
-    auto delta_train = X_whitened.middleRows(train_begin, train_rows);
+    const auto& pending = ssd ? ssd->active : X_whitened;
+    const uint32_t origin = ssd ? ssd->active_begin : 0;
+    auto delta_train = pending.middleRows(train_begin - origin, train_rows);
     IVFParams delta_params = ivf_params;
     delta_params.nlist = std::max(1u, delta_ivf_nlist);
     delta_params.kmeans_iterations = kDeltaKMeansIterationsDefault;
@@ -2227,12 +2380,12 @@ int main(int argc, char** argv) {
     Timer delta_seed_insert_timer;
     IngestProfiling delta_seed_profile;
     const Status add_delta_seed = AddRangeToIndex(shard.ivf,
-                                                  X_whitened,
+                                                  pending,
                                                   train_begin,
                                                   train_begin + train_rows,
                                                   config.dim,
                                                   shard.versions,
-                                                  &delta_seed_profile);
+                                                  &delta_seed_profile, nullptr, origin);
     if (!add_delta_seed.ok()) {
       return add_delta_seed;
     }
@@ -2275,6 +2428,7 @@ int main(int argc, char** argv) {
     if (active_delta->rows == 0) {
       return Status::InvalidArgument("FreezeActiveDeltaWindow: active_delta is empty");
     }
+    if (ssd) ssd->Freeze();
     frozen_delta = active_delta;
     active_delta.reset();
     pending_active_train = true;
@@ -2603,6 +2757,7 @@ int main(int argc, char** argv) {
     const uint32_t active_seed_rows = seen_rows > active_seed_begin ? seen_rows - active_seed_begin : 0;
 
     const VersionId old_whiten_version = whiten_version;
+    if (ssd) ssd->main.SetRandomAccess(false);
     double setup_ms = setup_timer.ElapsedMillis();
     double memory_trace_ms = 0.0;
     double profiling_collect_ms = 0.0;
@@ -2615,7 +2770,8 @@ int main(int argc, char** argv) {
           config.use_cosine
               ? ann::eval_memory::FitWhiteningFromSourcePrefix(
                     base_source, seen_rows, kAddBlockRows, whitening)
-              : ann::eval_memory::FitWhiteningFromWhitenedPrefix(
+              : ssd ? ssd->Fit(kAddBlockRows, old_whiten_version, whitening)
+                    : ann::eval_memory::FitWhiteningFromWhitenedPrefix(
                     X_whitened, seen_rows, old_whiten_version, kAddBlockRows, whitening);
       if (!new_whiten_res.ok()) {
         return new_whiten_res.status();
@@ -2637,7 +2793,12 @@ int main(int argc, char** argv) {
     Timer base_retarget_timer;
     MatrixRM new_x_whitened;
     Status transform_status;
-    if (!config.use_whitening || config.use_cosine) {
+    if (ssd) {
+      rebuilding = std::make_unique<BatchVectors>(&*io);
+      transform_status = rebuilding->Populate(
+          output_paths.results_dir, base_source, rebuild_main_rows, seen_rows, kAddBlockRows,
+          config, whitening, new_whiten_version, &X_whitened_norms, ssd.get(), old_whiten_version);
+    } else if (!config.use_whitening || config.use_cosine) {
       transform_status = ann::eval_memory::TransformSourcePrefixToIndexSpace(
           base_source,
           seen_rows,
@@ -2677,14 +2838,30 @@ int main(int argc, char** argv) {
     MatrixRM new_q_whitened = std::move(qb_res.value());
     const double query_transform_ms = query_transform_timer.ElapsedMillis();
 
+    if (ssd) {
+      // Batch has no concurrent readers. On failure we exit before another query.
+      main_components.clear();
+      main_ivf.reset();
+      active_delta.reset();
+      frozen_delta.reset();
+      sliding_window_doc_ids.clear();
+      ssd->active.resize(0, 0);
+      ssd->frozen.resize(0, 0);
+      ssd->main.ReleasePages();
+      TrimAllocatorRetainedMemory("global_rebuild_release_old");
+      Timer trace;
+      record_memory("global_rebuild_after_release_old", seen_rows);
+      memory_trace_ms += trace.ElapsedMillis();
+    }
     Timer main_setup_timer;
-    auto new_main_ivf = CreateIVFIndex();
+    auto new_main_ivf = ssd ? CreateBatchSSDMainIndex(nx) : CreateIVFIndex();
     std::vector<DocId> main_ids(static_cast<size_t>(rebuild_main_rows));
     std::iota(main_ids.begin(), main_ids.end(), 0);
     setup_ms += main_setup_timer.ElapsedMillis();
     Timer build_timer;
     std::vector<int> routing_assignments;
-    auto new_main_version_res = new_main_ivf->Build(new_x_whitened.topRows(rebuild_main_rows),
+    const auto rebuild_view = MainView(rebuilding.get(), new_x_whitened, rebuild_main_rows);
+    auto new_main_version_res = new_main_ivf->Build(rebuild_view,
                                                     main_ids,
                                                     ivf_params,
                                                     0,
@@ -2694,6 +2871,16 @@ int main(int argc, char** argv) {
     }
     const double main_build_ms = build_timer.ElapsedMillis();
     const VersionSet new_main_versions{new_whiten_version, new_main_version_res.value()};
+    if (ssd) {
+      std::vector<DocId>().swap(main_ids);
+      Timer trace;
+      auto components = collect_memory_components();
+      ann::eval_memory::AddIVFMemoryComponents("new_main", new_main_ivf, new_main_versions,
+                                              &components);
+      memory_trace.Record("global_rebuild_after_main_build", seen_rows, std::move(components),
+                          routing_assignments.size() * sizeof(int), storage_fields());
+      memory_trace_ms += trace.ElapsedMillis();
+    }
     Timer profiling_collect_timer;
     auto main_build_profile_res = new_main_ivf->GetBuildProfiling(new_main_versions);
     if (!main_build_profile_res.ok()) {
@@ -2705,7 +2892,7 @@ int main(int argc, char** argv) {
     Timer add_main_timer;
     IngestProfiling main_add_profile;
     Status add_main = AddRangeToIndex(new_main_ivf,
-                                      new_x_whitened,
+                                      rebuild_view,
                                       0,
                                       rebuild_main_rows,
                                       config.dim,
@@ -2718,6 +2905,10 @@ int main(int argc, char** argv) {
       return add_main;
     }
     const double main_add_ms = add_main_timer.ElapsedMillis();
+    if (ssd) {
+      std::vector<int>().swap(routing_assignments);
+      rebuilding->main.SetRandomAccess(true);
+    }
 
     std::optional<DeltaShard> rebuilt_active_delta;
     std::deque<DocId> rebuilt_sliding_window_doc_ids;
@@ -2731,7 +2922,8 @@ int main(int argc, char** argv) {
       if (active_seed_rows > 0) {
         Timer delta_timer;
         Timer delta_build_timer;
-        auto delta_train = new_x_whitened.middleRows(active_seed_begin, active_seed_rows);
+        const auto& seed = ssd ? rebuilding->active : new_x_whitened;
+        auto delta_train = seed.middleRows(ssd ? 0 : active_seed_begin, active_seed_rows);
         IVFParams delta_params = ivf_params;
         delta_params.nlist = std::max(1u, delta_ivf_nlist);
         delta_params.kmeans_iterations = kDeltaKMeansIterationsDefault;
@@ -2744,11 +2936,12 @@ int main(int argc, char** argv) {
         DeltaShard shard = active_res.value();
         Timer delta_add_timer;
         const Status add_delta_seed = AddRangeToIndex(shard.ivf,
-                                                      new_x_whitened,
+                                                      seed,
                                                       active_seed_begin,
                                                       seen_rows,
                                                       config.dim,
-                                                      shard.versions);
+                                                      shard.versions, nullptr, nullptr,
+                                                      ssd ? active_seed_begin : 0);
         if (!add_delta_seed.ok()) {
           return add_delta_seed;
         }
@@ -2769,10 +2962,10 @@ int main(int argc, char** argv) {
 
     double publication_ms = 0.0;
     Timer publication_prefix_timer;
-    X_whitened = std::move(new_x_whitened);
+    if (!ssd) X_whitened = std::move(new_x_whitened);
     publication_ms += publication_prefix_timer.ElapsedMillis();
     Timer norms_timer;
-    X_whitened_norms = X_whitened.rowwise().squaredNorm();
+    if (!ssd) X_whitened_norms = X_whitened.rowwise().squaredNorm();
     const double norms_recompute_ms = norms_timer.ElapsedMillis();
     Timer publication_timer;
     Q_whitened = std::move(new_q_whitened);
@@ -2786,6 +2979,7 @@ int main(int argc, char** argv) {
     pending_active_train = rebuilt_pending_active_train;
     pending_active_train_begin = rebuilt_pending_active_train_begin;
     sliding_window_doc_ids = std::move(rebuilt_sliding_window_doc_ids);
+    if (ssd) ssd = std::move(rebuilding);
     last_online_pq_stats = OnlinePQUpdateStats{};
     publication_ms += publication_timer.ElapsedMillis();
     Timer malloc_trim_timer;
@@ -2876,9 +3070,6 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     return Status::OK();
   };
 
-  const auto output_paths = ann::eval::BuildRunEvalOutputPaths(
-      config_path, base_dataset_path, dataset_label);
-  const std::filesystem::path& memory_trace_path = output_paths.memory_trace_path;
   const auto ts = std::chrono::duration_cast<std::chrono::seconds>(
                       std::chrono::system_clock::now().time_since_epoch())
                       .count();
@@ -2928,7 +3119,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
                              params,
                              cached_ground_truth,
                              ground_truth_out,
-                             batch_gt ? &*batch_gt : nullptr);
+                             batch_gt ? &*batch_gt : nullptr, ssd.get(), record_memory);
     if (!res.ok()) {
       return res.status();
     }
@@ -2956,6 +3147,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
                             bool active_window_ready,
                             bool will_commit_merge,
                             std::vector<MinibatchRecord> minibatches) -> Status {
+    if (prepare_batch && collect_snapshots) record_memory("snapshot", active_rows);
     if (prepare_batch || !collect_snapshots) {
       return Status::OK();
     }
@@ -2990,6 +3182,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     snap.update_codebook_update_ms = update_codebook_update_ms;
     snap.update_reencode_ms = update_reencode_ms;
     snap.query_eval_ms = metrics.query_eval_ms;
+    snap.query_wall_ms = metrics.query_wall_ms;
     snap.merge_compute_ms = pending_merge_compute_ms;
     snap.global_rebuild_ms = pending_global_rebuild_ms;
     snap.snapshot_total_ms =
@@ -3062,6 +3255,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     return Status::OK();
   };
 
+  Timer workload_timer;
   if (!load_final_state_cache && config.enable_streaming && rows_after_main > 0 &&
       config.nprobe_sweep.empty() && !prepare_final_state_cache) {
     auto pre_res = evaluate_rows(stream_start_idx, "pre_stream", stream_start_idx, stream_start_idx);
@@ -3158,15 +3352,21 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
         return 1;
       }
       MatrixRM chunk_whitened = std::move(chunk_whiten_res.value());
-      EnsureWhitenedCapacity(&X_whitened, end, nx, config.dim);
-      X_whitened.middleRows(begin, chunk) = chunk_whitened;
-      if (X_whitened_norms.size() < static_cast<Eigen::Index>(end)) {
-        X_whitened_norms.conservativeResize(static_cast<Eigen::Index>(end));
+      if (ssd) {
+        X_whitened_norms.conservativeResize(end);
+        X_whitened_norms.segment(begin, chunk) = chunk_whitened.rowwise().squaredNorm();
+        ssd->AppendDelta(std::move(chunk_whitened), batch_gt.has_value());
+      } else {
+        EnsureWhitenedCapacity(&X_whitened, end, nx, config.dim);
+        X_whitened.middleRows(begin, chunk) = chunk_whitened;
+        if (X_whitened_norms.size() < static_cast<Eigen::Index>(end)) {
+          X_whitened_norms.conservativeResize(static_cast<Eigen::Index>(end));
+        }
+        X_whitened_norms.segment(static_cast<Eigen::Index>(begin),
+                                 static_cast<Eigen::Index>(chunk)) =
+            X_whitened.middleRows(static_cast<Eigen::Index>(begin),
+                                  static_cast<Eigen::Index>(chunk)).rowwise().squaredNorm();
       }
-      X_whitened_norms.segment(static_cast<Eigen::Index>(begin),
-                               static_cast<Eigen::Index>(chunk)) =
-          X_whitened.middleRows(static_cast<Eigen::Index>(begin),
-                                static_cast<Eigen::Index>(chunk)).rowwise().squaredNorm();
       const double step_whitening_ms = whitening_timer.ElapsedMillis();
       record_memory("stream_after_chunk_transform",
                     end,
@@ -3190,24 +3390,26 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
           }
         }
 
+        const auto& delta_vectors = ssd ? ssd->active : X_whitened;
+        const uint32_t origin = ssd ? ssd->active_begin : 0;
         Result<OnlinePQUpdateStats> add_res = OnlinePQUpdateStats{};
         if (use_sliding_window) {
           add_res = AddRangeToIndexWithOnlinePQSlidingWindow(active_delta->ivf,
-                                                             X_whitened,
+                                                             delta_vectors,
                                                              begin,
                                                              end,
                                                              config.dim,
                                                              active_delta->versions,
                                                              delete_doc_ids,
-                                                             online_pq_options);
+                                                             online_pq_options, origin);
         } else {
           add_res = AddRangeToIndexWithOnlinePQ(active_delta->ivf,
-                                                X_whitened,
+                                                delta_vectors,
                                                 begin,
                                                 end,
                                                 config.dim,
                                                 active_delta->versions,
-                                                online_pq_options);
+                                                online_pq_options, origin);
         }
         if (!add_res.ok()) {
           std::cerr << add_res.status().ToString() << std::endl;
@@ -3233,9 +3435,9 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
           }
           active_delta->rows = active_delta->rows + chunk - deleted_rows;
         } else {
-        active_delta->rows += chunk;
-        record_memory("stream_after_delta_insert", end);
+          active_delta->rows += chunk;
         }
+        if (!use_sliding_window || ssd) record_memory("stream_after_delta_insert", end);
       }
       const double step_insert_ms = last_online_pq_stats.insert_ms;
       const double step_update_ms = step_whitening_ms + step_insert_ms;
@@ -3339,6 +3541,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
                 ? (static_cast<double>(chunk) / (step_update_ms / 1000.0))
                 : 0.0;
         minibatch.query_eval_ms = batch_metrics->query_eval_ms;
+        minibatch.query_wall_ms = batch_metrics->query_wall_ms;
         minibatch.nqe_batch = last_online_pq_stats.nqe_batch;
         minibatch.qe_ratio = last_online_pq_stats.qe_ratio;
         minibatch.codebook_drift = last_online_pq_stats.codebook_drift_l2;
@@ -3378,8 +3581,11 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
 
       bool snapshot_state_changed = false;
       if (should_commit_merge) {
+        if (ssd) record_memory("before_merge", next_insert_idx);
         Timer merge_commit_timer;
-        MatrixVectorAccessor vector_accessor(X_whitened, X_whitened_norms);
+        MatrixVectorAccessor memory_accessor(X_whitened, X_whitened_norms);
+        const VectorAccessor& vector_accessor = ssd
+            ? static_cast<const VectorAccessor&>(*ssd) : memory_accessor;
         auto merge_res = merge_frozen_delta_into_main(main_ivf,
                                                       main_versions,
                                                       frozen_delta->ivf,
@@ -3389,6 +3595,11 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
         if (!merge_res.ok()) {
           std::cerr << merge_res.status().ToString() << std::endl;
           return 1;
+        }
+        if (ssd) {
+          auto write = ssd->CommitFrozen();
+          if (!write.ok()) { std::cerr << write.ToString() << std::endl; return 1; }
+          main_components.clear();
         }
         const double merge_commit_ms = merge_commit_timer.ElapsedMillis();
         counters.AddMergeCompute(merge_res.value().merge_compute_ms);
@@ -3549,6 +3760,56 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     }
   }
 
+  auto record_final = [&]() {
+    record_memory("final", std::min<uint32_t>(next_insert_idx, nx));
+  };
+  auto write_memory_trace = [&]() -> Status {
+    const std::vector<ann::eval_memory::MemoryComponent> memory_metadata = {
+        {"base_rows", base_source.rows},
+        {"base_dim", base_source.dim},
+        {"base_raw_full_dataset_bytes",
+         ann::eval_memory::MatrixActiveBytes(base_source.rows, base_source.dim)},
+        {"query_rows", static_cast<uint64_t>(Q.rows())},
+        {"query_dim", static_cast<uint64_t>(Q.cols())},
+        {"memory_block_rows", kAddBlockRows},
+        {"raw_base_is_resident", base_source.UsesResidentMatrix() ? 1ull : 0ull}};
+    return ann::eval::WriteMemoryTraceJson(
+        memory_trace, memory_trace_path.string(), memory_metadata);
+  };
+  // Wall times include SSD page faults and synchronous writes. Retain the
+  // existing compute-only counters and latency/QPS definitions alongside them.
+  auto workload_fields = [&]() -> std::string {
+    if (!ssd) return {};
+    const double elapsed = workload_timer.ElapsedMillis();
+    double merge = 0, rebuild = 0;
+    for (const auto& event : merge_events) merge += event.merge_ms;
+    for (const auto& event : global_rebuild_events) rebuild += event.wall_total_ms;
+    std::ostringstream fields;
+    fields << std::setprecision(12)
+           << "\"workload_wall_ms\": " << elapsed
+           << ", \"merge_wall_ms\": " << merge
+           << ", \"global_rebuild_wall_ms\": " << rebuild << ", " << io->Mappings();
+    return fields.str();
+  };
+  auto finish_prepare = [&]() -> int {
+    const double wall_ms = full_run_timer.ElapsedMillis();
+    const auto timings = workload_fields();
+    record_final();
+    auto status = write_memory_trace();
+    if (!status.ok()) { std::cerr << status.ToString() << std::endl; return 1; }
+    if (ssd) {
+      std::ofstream result(output_paths.result_path);
+      result << "{\n  \"dataset\": \"" << ann::eval_memory::JsonEscape(dataset_label)
+             << "\",\n  \"metrics\": {\n    " << timings << memory_trace.events().back().storage_fields
+             << "\"main_vector_storage\": \"ssd\",\n    \"full_run_wall_ms\": " << wall_ms
+             << ",\n    \"merge_count\": " << merge_events.size()
+             << ",\n    \"global_rebuild_count\": " << global_rebuild_count << "\n  }\n}\n";
+      result.close();
+      if (!result) { std::cerr << "Failed to write prepare metrics" << std::endl; return 1; }
+    }
+    return 0;
+  };
+
   if (batch_gt) {
     auto status = batch_gt->Finish();
     if (!status.ok()) {
@@ -3558,7 +3819,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     if (prepare_batch) {
       std::cout << "[BATCH_CACHE] initial Main and snapshot GT saved in "
                 << config.batch_cache_dir << std::endl;
-      return 0;
+      return finish_prepare();
     }
   }
 
@@ -3598,8 +3859,10 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
       std::cerr << "final-state index routes contain duplicate vector IDs" << std::endl;
       return 1;
     }
+    if (ssd) record_memory("before_gt", next_insert_idx);
     auto gt_res = ExactSearchDocIdsBlockwise(Q_whitened, X_whitened,
-                                              searchable_doc_ids, config.topk);
+                                              searchable_doc_ids, config.topk, ssd.get());
+    if (ssd) record_memory("after_gt", next_insert_idx);
     if (!gt_res.ok()) { std::cerr << gt_res.status().ToString() << std::endl; return 1; }
     final_ground_truth = std::move(gt_res.value());
   } else if (config.nprobe_sweep.empty()) {
@@ -3647,7 +3910,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
                                   cached_ground_truth.empty() ? nullptr : &cached_ground_truth,
                                   (i == 0 && cached_ground_truth.empty())
                                       ? &cached_ground_truth
-                                      : nullptr);
+                                      : nullptr, nullptr, ssd.get(), record_memory);
       if (!result.ok()) {
         std::cerr << result.status().ToString() << std::endl;
         return 1;
@@ -3661,6 +3924,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     }
     final_ground_truth = std::move(cached_ground_truth);
   }
+  const auto workload_timings = workload_fields();
   if (config.final_state_cache_mode == "save" || prepare_final_state_cache) {
     if (final_ground_truth.size() != static_cast<size_t>(Q.rows())) {
       std::cerr << "final-state cache GT query count mismatch" << std::endl;
@@ -3704,7 +3968,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     cache.whitening = std::move(whitening_bytes);
     cache.main_index = std::move(main_bytes.value());
     cache.ground_truth = std::move(final_ground_truth);
-    if (config.final_state_cache_store_vectors) {
+    if (!ssd && config.final_state_cache_store_vectors) {
       cache.whitened_vectors = X_whitened.topRows(next_insert_idx);
     }
     std::vector<DocId> indexed_ids;
@@ -3759,6 +4023,8 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
     if (save_status.ok()) save_status = save_delta(active_delta, true);
     if (save_status.ok()) save_status = save_delta(frozen_delta, false);
     if (save_status.ok()) save_status = SaveFinalStateCache(config.final_state_cache_path, cache);
+    if (save_status.ok() && ssd && config.final_state_cache_store_vectors)
+      save_status = ssd->SaveDense(config.final_state_cache_path, kAddBlockRows);
     if (!save_status.ok()) {
       std::cerr << save_status.ToString() << std::endl;
       return 1;
@@ -3770,7 +4036,7 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
 
   if (prepare_final_state_cache) {
     std::cout << "[FINAL_STATE_CACHE] prepare complete; ANN queries were skipped" << std::endl;
-    return 0;
+    return finish_prepare();
   }
   const double online_update_total_ms =
       total_update_ms + total_merge_compute_ms + total_global_rebuild_ms;
@@ -3880,20 +4146,8 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
 
   const bool debug_output_enabled =
       config.enable_miss_diag || config.enable_rerank_source_diag || config.enable_latency_debug;
-  auto write_memory_trace = [&]() -> Status {
-    record_memory("final", std::min<uint32_t>(next_insert_idx, nx));
-    const std::vector<ann::eval_memory::MemoryComponent> memory_metadata = {
-        {"base_rows", base_source.rows},
-        {"base_dim", base_source.dim},
-        {"base_raw_full_dataset_bytes",
-         ann::eval_memory::MatrixActiveBytes(base_source.rows, base_source.dim)},
-        {"query_rows", static_cast<uint64_t>(Q.rows())},
-        {"query_dim", static_cast<uint64_t>(Q.cols())},
-        {"memory_block_rows", kAddBlockRows},
-        {"raw_base_is_resident", base_source.UsesResidentMatrix() ? 1ull : 0ull}};
-    return ann::eval::WriteMemoryTraceJson(
-        memory_trace, memory_trace_path.string(), memory_metadata);
-  };
+  // Share one final SSD sample across both outputs, before writing either file.
+  if (ssd) record_final();
   const ann::eval::RunEvalResultData output_data{
       dataset_label,
       static_cast<int64_t>(ts),
@@ -3947,13 +4201,15 @@ ann::eval::PrintGlobalRebuildProfileSummary(setup_ms,
       online_avg_drift,
       debug_output_enabled,
       ShouldComputeGroundTruth(config),
-      full_run_wall_ms};
+      full_run_wall_ms, ssd ? workload_timings + memory_trace.events().back().storage_fields
+                            : std::string{}};
   const Status result_write_status =
       ann::eval::WriteRunEvalResultJson(result_path, output_data);
   if (!result_write_status.ok()) {
     std::cerr << "Failed to write results to " << result_path << std::endl;
     return 1;
   }
+  if (!ssd) record_final();
   Status memory_write_status = write_memory_trace();
   if (!memory_write_status.ok()) {
     std::cerr << memory_write_status.ToString() << std::endl;

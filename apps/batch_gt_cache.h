@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <unordered_set>
+#include <memory>
 
 #include "common/config.h"
 #include "common/prebuilt_index.h"
@@ -28,10 +28,11 @@ inline uint64_t BatchMainFingerprint(const PrebuiltMainIndexArtifact& artifact) 
 }
 
 inline Status SaveBatchMain(const std::string& dir, const PrebuiltMainIndexMetadata& metadata,
-                            IVFIndex& index, WhiteningModel& whitening, uint64_t* fingerprint) {
+                            std::shared_ptr<IVFIndex>& index, WhiteningModel& whitening,
+                            uint64_t* fingerprint, bool ssd) {
   PrebuiltMainIndexArtifact artifact;
   artifact.metadata = metadata;
-  auto bytes = index.Serialize();
+  auto bytes = index->Serialize();
   if (!bytes.ok()) return bytes.status();
   artifact.index_bytes = std::move(bytes.value());
   if (metadata.use_whitening) {
@@ -48,7 +49,8 @@ inline Status SaveBatchMain(const std::string& dir, const PrebuiltMainIndexMetad
     auto status = whitening.Deserialize(artifact.whitening_bytes);
     if (!status.ok()) return status;
   }
-  return index.Deserialize(artifact.index_bytes);
+  if (ssd) index = CreateBatchSSDMainIndex(metadata.total_rows);
+  return index->Deserialize(artifact.index_bytes);
 }
 
 class BatchGTCache {
@@ -85,25 +87,26 @@ class BatchGTCache {
   // Binary records in evaluation order. Validate the actual transformed inputs,
   // including the live ID set (pending Delta rows may be absent).
   Status Transfer(uint32_t seen, VersionId version, const MatrixRM& x, const MatrixRM& q,
-                  uint32_t k, const std::vector<DocId>& ids,
-                  const std::unordered_set<DocId>& live) {
+                  uint32_t k, size_t live_rows, const std::vector<uint8_t>& mask,
+                  const uint64_t* generated_prefix = nullptr) {
     if (version != version_ || seen < hashed_) {
       version_ = version;
       hashed_ = 0;
       prefix_ = seed;
     }
-    if (seen > hashed_) {
+    if (generated_prefix) {
+      prefix_ = *generated_prefix;
+      hashed_ = seen;
+    } else if (seen > hashed_) {
       prefix_ = BatchFingerprint(x.data() + static_cast<size_t>(hashed_) * x.cols(),
                      static_cast<size_t>(seen - hashed_) * x.cols() * sizeof(float), prefix_);
       hashed_ = seen;
     }
-    std::vector<uint8_t> mask((static_cast<size_t>(seen) + 7) / 8);
-    for (DocId id : ids) mask[id / 8] |= 1u << (id % 8);
-    const size_t width = std::min<size_t>(k, ids.size());
+    const size_t width = std::min<size_t>(k, live_rows);
     const size_t nq = static_cast<size_t>(q.rows());
     using Header = std::array<uint64_t, 10>;
-    Header header{0x4453505147540001ULL, seen, version, static_cast<uint64_t>(x.cols()),
-                  nq, k, ids.size(), prefix_, BatchFingerprint(q.data(), q.size() * sizeof(float)),
+    Header header{0x4453505147540001ULL, seen, version, static_cast<uint64_t>(q.cols()),
+                  nq, k, live_rows, prefix_, BatchFingerprint(q.data(), q.size() * sizeof(float)),
                   BatchFingerprint(mask.data(), mask.size())};
     const std::string label = "batch GT at base_rows=" + std::to_string(seen);
     if (preparing) {
@@ -127,7 +130,8 @@ class BatchGTCache {
       checksum = BatchFingerprint(bytes, len, checksum);
       if (!preparing) {
         for (DocId id : row)
-          if (!live.count(id)) return Status::InvalidArgument("Non-live ID in " + label);
+          if (id >= seen || !(mask[id / 8] & (1u << (id % 8))))
+            return Status::InvalidArgument("Non-live ID in " + label);
       }
     }
     if (preparing) {

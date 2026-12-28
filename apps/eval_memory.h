@@ -395,6 +395,7 @@ struct MemoryComponent {
 };
 
 struct MemoryTraceEvent {
+  std::string storage_fields;
   uint32_t id{0};
   std::string stage;
   uint32_t active_rows{0};
@@ -432,8 +433,10 @@ class MemoryTraceRecorder {
   void Record(std::string stage,
               uint32_t active_rows,
               std::vector<MemoryComponent> components,
-              uint64_t transient_estimate_bytes = 0) {
+              uint64_t transient_estimate_bytes = 0,
+              std::string storage_fields = {}) {
     MemoryTraceEvent event;
+    event.storage_fields = std::move(storage_fields);
     event.id = static_cast<uint32_t>(events_.size());
     event.stage = std::move(stage);
     event.active_rows = active_rows;
@@ -488,6 +491,7 @@ class MemoryTraceRecorder {
       const auto& event = events_[i];
       ofs << "    {\n";
       ofs << "      \"id\": " << event.id << ",\n";
+      if (!event.storage_fields.empty()) ofs << "      " << event.storage_fields << "\n";
       ofs << "      \"stage\": \"" << JsonEscape(event.stage) << "\",\n";
       ofs << "      \"active_rows\": " << event.active_rows << ",\n";
       ofs << "      \"process_rss_bytes\": " << event.process_rss_bytes << ",\n";

@@ -180,6 +180,10 @@ Result<Config> LoadConfigFromJson(const std::string& path) {
   ExtractUintArray(text, "nprobe_sweep", &cfg.nprobe_sweep);
   ExtractString(text, "batch_cache_mode", &cfg.batch_cache_mode);
   ExtractString(text, "batch_cache_dir", &cfg.batch_cache_dir);
+  ExtractString(text, "main_vector_storage", &cfg.main_vector_storage);
+  ExtractString(text, "main_vector_ssd_dir", &cfg.main_vector_ssd_dir);
+  if (cfg.main_vector_storage != "memory" && cfg.main_vector_storage != "ssd")
+    return Status::InvalidArgument("main_vector_storage must be memory or ssd");
   ExtractString(text, "final_state_cache_mode", &cfg.final_state_cache_mode);
   ExtractString(text, "final_state_cache_path", &cfg.final_state_cache_path);
   ExtractBool(text, "final_state_cache_store_vectors", &cfg.final_state_cache_store_vectors);

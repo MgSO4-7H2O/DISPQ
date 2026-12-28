@@ -392,7 +392,8 @@ inline Status SaveFinalStateCache(const std::string& dir, const FinalStateCache&
   return Status::OK();
 }
 
-inline Result<FinalStateCache> LoadFinalStateCache(const std::string& dir) {
+inline Result<FinalStateCache> LoadFinalStateCache(const std::string& dir,
+                                                  bool stream_dense_vectors = false) {
   if (dir.empty()) return Status::InvalidArgument("final-state cache path is empty");
   const std::filesystem::path root(dir);
   FinalStateCache cache;
@@ -423,11 +424,13 @@ inline Result<FinalStateCache> LoadFinalStateCache(const std::string& dir) {
   cache.deleted = std::move(deleted.value());
   const auto vectors_path = root / "whitened_vectors.bin";
   if (std::filesystem::exists(root / "live_vectors.bin")) {
+    if (stream_dense_vectors)
+      return Status::InvalidArgument("Batch SSD requires a dense final-state cache");
     auto s = final_state_cache_internal::ReadSparseWhitenedVectors(
         root / "live_vectors.bin", cache.metadata.dim, &cache.whitened_doc_ids,
         &cache.whitened_vectors);
     if (!s.ok()) return s;
-  } else if (std::filesystem::exists(vectors_path)) {
+  } else if (!stream_dense_vectors && std::filesystem::exists(vectors_path)) {
     auto vectors = final_state_cache_internal::ReadWhitenedVectors(
         vectors_path, cache.metadata.seen_rows, cache.metadata.dim);
     if (!vectors.ok()) return vectors.status();

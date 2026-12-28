@@ -839,6 +839,12 @@ Status WriteRunEvalResultJson(const std::filesystem::path& path,
   const auto full_run_wall_ms = data.full_run_wall_ms;
   const auto ground_truth_available = data.ground_truth_available;
   const double total_maintenance_ms = data.total_maintenance_ms;
+  auto write_storage = [&]() {
+    if (data.storage_fields.empty()) return;
+    ofs << "    " << data.storage_fields << "\n"
+        << "    \"main_vector_storage\": \"ssd\",\n"
+        << "    \"query_wall_ms\": " << final_metrics.query_wall_ms << ",\n";
+  };
   if (!debug_output_enabled) {
     ofs << "{\n";
     ofs << "  \"dataset\": \"" << dataset_label << "\",\n";
@@ -875,6 +881,7 @@ Status WriteRunEvalResultJson(const std::filesystem::path& path,
         << (final_metrics.recall_available ? "true" : "false") << ",\n";
     ofs << "    \"recall@" << config.topk << "\": " << final_metrics.recall << ",\n";
     ofs << "    \"full_run_wall_ms\": " << full_run_wall_ms << ",\n";
+    write_storage();
     ofs << "    \"recall_new\": " << final_metrics.recall_new << ",\n";
     ofs << "    \"recall_old\": " << final_metrics.recall_old << ",\n";
     ofs << "    \"gt_new_ratio\": " << final_metrics.gt_new_ratio << ",\n";
@@ -1040,6 +1047,8 @@ Status WriteRunEvalResultJson(const std::filesystem::path& path,
       ofs << "      \"latency_ms\": " << snap.latency_ms << ",\n";
       ofs << "      \"end_to_end_overhead_ms\": " << snap.end_to_end_overhead_ms << ",\n";
       ofs << "      \"query_qps\": " << snap.query_qps << ",\n";
+      if (snap.query_wall_ms > 0)
+        ofs << "      \"query_wall_ms\": " << snap.query_wall_ms << ",\n";
       ofs << "      \"update_ms\": " << snap.update_ms << ",\n";
       ofs << "      \"update_whitening_ms\": " << snap.update_whitening_ms << ",\n";
       ofs << "      \"update_insert_ms\": " << snap.update_insert_ms << ",\n";
@@ -1180,6 +1189,7 @@ Status WriteRunEvalResultJson(const std::filesystem::path& path,
   ofs << "    \"avg_pq_adc_scan_us\": " << final_metrics.avg_pq_adc_scan_us << ",\n";
   ofs << "    \"recall@" << config.topk << "\": " << final_metrics.recall << ",\n";
   ofs << "    \"full_run_wall_ms\": " << full_run_wall_ms << ",\n";
+  write_storage();
   ofs << "    \"recall_new\": " << final_metrics.recall_new << ",\n";
   ofs << "    \"recall_old\": " << final_metrics.recall_old << ",\n";
   ofs << "    \"gt_new_ratio\": " << final_metrics.gt_new_ratio << ",\n";
@@ -1318,6 +1328,8 @@ Status WriteRunEvalResultJson(const std::filesystem::path& path,
     ofs << "    \"end_to_end_overhead_ms\": " << pre_stream_metrics->end_to_end_overhead_ms << ",\n";
     ofs << "    \"avg_search_ms\": " << pre_stream_metrics->avg_search_ms << ",\n";
     ofs << "    \"query_qps\": " << pre_stream_metrics->query_qps << ",\n";
+    if (pre_stream_metrics->query_wall_ms > 0)
+      ofs << "    \"query_wall_ms\": " << pre_stream_metrics->query_wall_ms << ",\n";
     ofs << "    \"avg_scanned\": " << pre_stream_metrics->scanned_avg << ",\n";
     ofs << "    \"query_eval_ms\": " << pre_stream_metrics->query_eval_ms << ",\n";
     ofs << "    \"gt_probed_rate\": " << pre_stream_metrics->gt_probed_rate << ",\n";
@@ -1504,6 +1516,8 @@ Status WriteRunEvalResultJson(const std::filesystem::path& path,
     ofs << "      \"avg_search_ms\": " << snap.avg_search_ms << ",\n";
     ofs << "      \"avg_scanned\": " << snap.avg_scanned << ",\n";
     ofs << "      \"query_qps\": " << snap.query_qps << ",\n";
+    if (snap.query_wall_ms > 0)
+      ofs << "      \"query_wall_ms\": " << snap.query_wall_ms << ",\n";
     ofs << "      \"update_ms\": " << snap.update_ms << ",\n";
     ofs << "      \"update_whitening_ms\": " << snap.update_whitening_ms << ",\n";
     ofs << "      \"update_insert_ms\": " << snap.update_insert_ms << ",\n";
@@ -1574,6 +1588,8 @@ Status WriteRunEvalResultJson(const std::filesystem::path& path,
       ofs << "          \"avg_search_ms\": " << mb.avg_search_ms << ",\n";
       ofs << "          \"avg_scanned\": " << mb.avg_scanned << ",\n";
       ofs << "          \"query_qps\": " << mb.query_qps << ",\n";
+      if (mb.query_wall_ms > 0)
+        ofs << "          \"query_wall_ms\": " << mb.query_wall_ms << ",\n";
       ofs << "          \"update_ms\": " << mb.update_ms << ",\n";
       ofs << "          \"update_whitening_ms\": " << mb.update_whitening_ms << ",\n";
       ofs << "          \"update_insert_ms\": " << mb.update_insert_ms << ",\n";

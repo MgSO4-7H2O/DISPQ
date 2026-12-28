@@ -18,6 +18,8 @@ struct Config {
   // Batch replay uses an initial Main and one exact GT record per evaluation.
   std::string batch_cache_mode{"off"};
   std::string batch_cache_dir;
+  std::string main_vector_storage{"memory"};
+  std::string main_vector_ssd_dir;  // Empty uses the existing run or index output directory.
   // Optional reusable terminal-state artifact. "save" writes it after a full run;
   // "load" bypasses mutation replay and evaluates the cached final state.
   std::string final_state_cache_mode{"off"};

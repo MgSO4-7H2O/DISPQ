@@ -111,6 +111,7 @@ struct EvalMetrics {
   double update_per_vector_ms{0.0};
   double update_throughput_vecps{0.0};
   double query_eval_ms{0.0};
+  double query_wall_ms{0.0};
   uint32_t query_count{0};
   double gt_probed_rate{0.0};
   double recall_on_probed_gt{0.0};
@@ -173,6 +174,7 @@ struct MinibatchRecord {
   double update_reencode_ms{0.0};
   double update_throughput_vecps{0.0};
   double query_eval_ms{0.0};
+  double query_wall_ms{0.0};
   double nqe_batch{0.0};
   double qe_ratio{1.0};
   double codebook_drift{0.0};
@@ -219,6 +221,7 @@ struct SnapshotRecord {
   double update_codebook_update_ms{0.0};
   double update_reencode_ms{0.0};
   double query_eval_ms{0.0};
+  double query_wall_ms{0.0};
   double merge_compute_ms{0.0};
   double global_rebuild_ms{0.0};
   double snapshot_total_ms{0.0};

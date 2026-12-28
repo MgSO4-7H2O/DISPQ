@@ -604,7 +604,8 @@ void AppendIndexData(std::vector<uint8_t>* bytes, const IndexData& data) {
 
 Result<std::unique_ptr<IndexData>> ReadIndexData(const std::vector<uint8_t>& bytes,
                                                  size_t* offset,
-                                                 uint32_t format_version) {
+                                                 uint32_t format_version,
+                                                 bool require_pq) {
   auto data = std::make_unique<IndexData>();
   Status status = ReadPod(bytes, offset, &data->dim);
   if (!status.ok()) return status;
@@ -614,6 +615,8 @@ Result<std::unique_ptr<IndexData>> ReadIndexData(const std::vector<uint8_t>& byt
   if (!status.ok()) return status;
   status = ReadBool(bytes, offset, &data->use_pq);
   if (!status.ok()) return status;
+  if (require_pq && !data->use_pq)
+    return Status::InvalidArgument("SSD Main requires a prebuilt IVF-PQ index");
   status = ReadBool(bytes, offset, &data->pq_residual);
   if (!status.ok()) return status;
   if (format_version >= 2) {
@@ -1976,8 +1979,11 @@ SearchResult SearchSingleQuery(const IndexData& data,
 
 class KMeansIVFIndex : public IVFIndex {
   struct RemovedDoc;
+  const uint32_t doc_id_limit_;
 
  public:
+  explicit KMeansIVFIndex(uint32_t doc_id_limit = 0) : doc_id_limit_(doc_id_limit) {}
+
   Result<VersionId> Build(Eigen::Ref<const MatrixRM> Xw,
                           const std::vector<DocId>& ids,
                           const IVFParams& p,
@@ -3742,7 +3748,8 @@ class KMeansIVFIndex : public IVFIndex {
       for (const auto& records : patch.replacement_records) {
         patch_record_count += records.size();
       }
-      patch_doc_ids.reserve(static_cast<size_t>(patch_record_count));
+      std::vector<bool> seen(doc_id_limit_);
+      if (!doc_id_limit_) patch_doc_ids.reserve(static_cast<size_t>(patch_record_count));
       for (size_t i = 0; i < patch.partition_ids.size(); ++i) {
         const auto& records = patch.replacement_records[i];
         if (has_prepared_pq) {
@@ -3765,9 +3772,12 @@ class KMeansIVFIndex : public IVFIndex {
             return Status::InvalidArgument(
                 "CommitPartitionPatch: record shape or target mismatch");
           }
-          if (!patch_doc_ids.insert(rec.doc_id).second) {
+          if (doc_id_limit_ && rec.doc_id >= doc_id_limit_)
+            return Status::InvalidArgument("CommitPartitionPatch: DocID outside dataset");
+          if (doc_id_limit_ ? bool(seen[rec.doc_id]) : !patch_doc_ids.insert(rec.doc_id).second) {
             return Status::AlreadyExists("CommitPartitionPatch: duplicate doc_id in patch");
           }
+          if (doc_id_limit_) seen[rec.doc_id] = true;
           uint32_t existing_list = 0;
           if (data.doc_to_list.Get(rec.doc_id, &existing_list) &&
               (existing_list >= data.nlist ||
@@ -3801,9 +3811,9 @@ class KMeansIVFIndex : public IVFIndex {
         const auto& old_entries = data.lists[static_cast<size_t>(partition_id)];
         PreparedPartitionReplacement replacement;
         replacement.partition_id = partition_id;
-        replacement.old_doc_ids.reserve(old_entries.size());
+        if (!doc_id_limit_) replacement.old_doc_ids.reserve(old_entries.size());
         for (const auto& entry : old_entries) {
-          replacement.old_doc_ids.push_back(entry.doc_id);
+          if (!doc_id_limit_) replacement.old_doc_ids.push_back(entry.doc_id);
           prepared_doc_map.Erase(entry.doc_id);
         }
         old_record_count += old_entries.size();
@@ -3895,7 +3905,7 @@ class KMeansIVFIndex : public IVFIndex {
         prepared_partitions.push_back(std::move(replacement));
       }
 
-      if (!patch_doc_ids.empty()) {
+      if (patch_record_count != 0) {
         prepared_doc_map.EnsureRange(min_new_doc_id, max_new_doc_id);
         for (const auto& replacement : prepared_partitions) {
           for (DocId doc_id : replacement.doc_ids) {
@@ -4189,7 +4199,7 @@ class KMeansIVFIndex : public IVFIndex {
     VersionId max_version = 0;
     uint64_t max_mutation_generation = 0;
     for (uint32_t i = 0; i < data_count; ++i) {
-      auto data_res = ReadIndexData(bytes, &offset, format_version);
+      auto data_res = ReadIndexData(bytes, &offset, format_version, doc_id_limit_ != 0);
       if (!data_res.ok()) {
         return data_res.status();
       }
@@ -4426,5 +4436,9 @@ class KMeansIVFIndex : public IVFIndex {
 }  // namespace
 
 std::shared_ptr<IVFIndex> CreateIVFIndex() { return std::make_shared<KMeansIVFIndex>(); }
+
+std::shared_ptr<IVFIndex> CreateBatchSSDMainIndex(uint32_t doc_id_limit) {
+  return std::make_shared<KMeansIVFIndex>(doc_id_limit);
+}
 
 }  // namespace ann

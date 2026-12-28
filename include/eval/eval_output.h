@@ -89,6 +89,7 @@ struct RunEvalResultData {
   bool debug_output_enabled;
   bool ground_truth_available;
   double full_run_wall_ms;
+  std::string storage_fields;
 };
 
 Status WriteRunEvalResultJson(const std::filesystem::path& path,

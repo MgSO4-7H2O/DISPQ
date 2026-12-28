@@ -410,5 +410,7 @@ class IVFIndex {
 };
 
 std::shared_ptr<IVFIndex> CreateIVFIndex();
+// Batch Main with a known [0, doc_id_limit) space for compact patch validation.
+std::shared_ptr<IVFIndex> CreateBatchSSDMainIndex(uint32_t doc_id_limit);
 
 }  // namespace ann
